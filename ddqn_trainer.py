@@ -52,7 +52,7 @@ class DuelingDDQNTrainer:
                 # 修改：1天内的小时（0-23）
                 hour = (env_train.current_day * 24) + (env_train.current_step // 4)
                 if 0 <= hour < 24:
-                    total_load = env_train.load_demand + env_train.ac_load.current_power + env_train.ev_load.current_power + env_train.shiftable_power
+                    total_load = env_train.load_demand + env_train.ev_load.current_power
                     global_hourly_loads.append(total_load)
                     global_hourly_pvs.append(env_train._get_pv_output())
                     hour_to_loads[hour].append(total_load)
@@ -188,9 +188,7 @@ class DuelingDDQNTrainer:
                 continue
 
             # 统一柔性负荷初始状态
-            env_ddqn.ac_load.current_temp = 25.0
             env_ddqn.ev_load.soc = 0.6
-            env_ddqn.shiftable_power = 0.0
             env_ddqn.prev_soc = env_ddqn.battery_soc
 
             done = False
@@ -201,21 +199,20 @@ class DuelingDDQNTrainer:
                 step_count += 1
                 # 记录当前状态数据
                 raw_pv = env_ddqn._get_pv_output()
-                total_flexible_power = (env_ddqn.ac_load.current_power +
-                                        env_ddqn.ev_load.current_power +
-                                        env_ddqn.shiftable_power)
                 current_day_idx = env_ddqn.test_date_index % len(env_ddqn.charging_values)
                 current_step_idx = env_ddqn.current_step % 96
                 real_base_load = env_ddqn.charging_values[current_day_idx][current_step_idx]
-                total_load = real_base_load + total_flexible_power
+                ev_power = env_ddqn.ev_load.current_power
+                total_load = real_base_load + ev_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
                 daily_socs.append(env_ddqn.battery_soc)
                 daily_pv_util.append(env_ddqn._get_pv_utilization_ratio())
                 daily_prices.append(env_ddqn._get_electricity_price())
+                daily_battery_powers.append(env_ddqn.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(env_ddqn.ev_load.current_power)
+                daily_ev_loads.append(ev_power)
                 
                 # 执行动作
                 if step_count == 1:
@@ -223,7 +220,6 @@ class DuelingDDQNTrainer:
                 else:
                     action = agent_ddqn.choose_action(state, isTrain=False)
                 next_state, _, done, _ = env_ddqn.step(action)
-                daily_battery_powers.append(env_ddqn.battery_power_kw)
                 
                 if step_count >= max_steps:
                     done = True
@@ -429,7 +425,7 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 # === 修复3: 确保连续数据收集 ===
                 hour = (env_train.current_day * 24) + (env_train.current_step // 4)
                 if 0 <= hour < 7 * 24:
-                    total_load = env_train.load_demand + env_train.ac_load.current_power + env_train.ev_load.current_power + env_train.shiftable_power
+                    total_load = env_train.load_demand + env_train.ev_load.current_power
                     global_hourly_loads.append(total_load)
                     global_hourly_pvs.append(env_train._get_pv_output())
                     hour_to_loads[hour].append(total_load)
@@ -585,10 +581,6 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             'base_loads': []
         }
         all_ev_loads = []
-        all_battery_powers = []
-        all_battery_powers = []
-        all_battery_powers = []
-        all_battery_powers = []
         all_battery_powers = []  # 新增：收集储能原始功率数据
         
         max_steps = 96  # 单日96步
@@ -610,11 +602,6 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             daily_loads, daily_pvs, daily_socs = [], [], []
             daily_pv_util, daily_prices, daily_base_loads = [], [], []
             daily_ev_loads = []
-            daily_battery_powers = []
-            daily_battery_powers = []
-            daily_battery_powers = []
-            daily_battery_powers = []
-            daily_battery_powers = []
             daily_battery_powers = []  # 新增：每日储能功率
             
             state = env_tdqn.reset()
@@ -622,9 +609,7 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             step_count = 0
             
             # 统一初始状态
-            env_tdqn.ac_load.current_temp = 25.0
             env_tdqn.ev_load.soc = 0.6
-            env_tdqn.shiftable_power = 0.0
             env_tdqn.prev_soc = env_tdqn.battery_soc
             
             while not done and step_count < max_steps:
@@ -632,13 +617,11 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 
                 # 记录数据
                 raw_pv = env_tdqn._get_pv_output()
-                total_flexible_power = (env_tdqn.ac_load.current_power +
-                                        env_tdqn.ev_load.current_power +
-                                        env_tdqn.shiftable_power)
                 current_day_idx = env_tdqn.test_date_index % len(env_tdqn.charging_values)
                 current_step_idx = env_tdqn.current_step % 96
                 real_base_load = env_tdqn.charging_values[current_day_idx][current_step_idx]
-                total_load = real_base_load + total_flexible_power
+                ev_power = env_tdqn.ev_load.current_power
+                total_load = real_base_load + ev_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -646,8 +629,9 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 daily_pv_util.append(env_tdqn._get_pv_utilization_ratio())
                 daily_prices.append(env_tdqn._get_electricity_price())
                 daily_base_loads.append(real_base_load)
+                daily_battery_powers.append(env_tdqn.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(env_tdqn.ev_load.current_power)
+                daily_ev_loads.append(ev_power)
                 
                 # 执行动作
                 if step_count == 1:
@@ -655,7 +639,6 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 else:
                     action = agent_tdqn.choose_action(state, isTrain=False)
                 next_state, _, done, _ = env_tdqn.step(action)
-                daily_battery_powers.append(env_tdqn.battery_power_kw)
                 state = next_state
             
             # 将当天数据添加到总结果中
@@ -936,9 +919,7 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
             done = False
             step_count = 0
 
-            env_adqn.ac_load.current_temp = 25.0
             env_adqn.ev_load.soc = 0.6
-            env_adqn.shiftable_power = 0.0
             env_adqn.prev_soc = env_adqn.battery_soc
             agent_adqn.state_buffer = deque(maxlen=agent_adqn.sequence_length * 2)
             for _ in range(agent_adqn.sequence_length):
@@ -948,15 +929,11 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
                 step_count += 1
 
                 raw_pv = env_adqn._get_pv_output()
-                total_flexible_power = (
-                    env_adqn.ac_load.current_power +
-                    env_adqn.ev_load.current_power +
-                    env_adqn.shiftable_power
-                )
                 current_day_idx = env_adqn.test_date_index % len(env_adqn.charging_values)
                 current_step_idx = env_adqn.current_step % 96
                 real_base_load = env_adqn.charging_values[current_day_idx][current_step_idx]
-                total_load = real_base_load + total_flexible_power
+                ev_power = env_adqn.ev_load.current_power
+                total_load = real_base_load + ev_power
 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -964,16 +941,14 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
                 daily_pv_util.append(env_adqn._get_pv_utilization_ratio())
                 daily_prices.append(env_adqn._get_electricity_price())
                 daily_base_loads.append(real_base_load)
-                daily_ev_loads.append(env_adqn.ev_load.current_power)
+                daily_battery_powers.append(env_adqn.battery_power_kw)
+                daily_ev_loads.append(ev_power)
 
                 if step_count == 1:
                     action = -1
                 else:
                     action = agent_adqn.choose_action(state, isTrain=False)
                 next_state, _, done, _ = env_adqn.step(action)
-                if 'daily_battery_powers' not in locals():
-                    daily_battery_powers = []
-                daily_battery_powers.append(env_adqn.battery_power_kw)
                 state = next_state
 
             all_test_results['loads'].extend(daily_loads)
@@ -983,8 +958,6 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
             all_test_results['prices'].extend(daily_prices)
             all_test_results['base_loads'].extend(daily_base_loads)
             all_ev_loads.extend(daily_ev_loads)
-            if 'all_battery_powers' not in locals():
-                all_battery_powers = []
             all_battery_powers.extend(daily_battery_powers)
 
             if (day_idx + 1) % 10 == 0:

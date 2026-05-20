@@ -5,6 +5,7 @@ import scipy
 import os
 import datetime
 from datetime import timedelta
+from feature_flags import ENABLE_AC_LOAD, ENABLE_SHIFTABLE_LOAD
 from collections import deque  # 添加 deque 导入
 '''
 这段代码定义了一个虚拟电厂环境，用于模拟虚拟电厂的运行。
@@ -133,12 +134,88 @@ class CountrysideEnv(gym.Env):
     global_test_pv_data = None
     global_test_dates = None
     test_data_index = 0  # 类变量，用于统一测试数据索引
-    def __init__(self,algo, num_days=1, user_type="resident", voltage_level="low", mode='train', verbose=False, test_index=0, lock_first_action=False, enable_ev_fallback=False):
+    def _build_action_mapping(self):
+        action_mapping = [0, 1]
+        if self.enable_ac_load:
+            action_mapping.append(2)
+        action_mapping.append(3)
+        if self.enable_shiftable_load:
+            action_mapping.append(4)
+        return action_mapping
+
+    def _build_state_size(self):
+        state_size = 7
+        if self.enable_ac_load:
+            state_size += 2
+        state_size += 1
+        if self.enable_shiftable_load:
+            state_size += 1
+        if self.enable_ac_load:
+            state_size += 1
+        state_size += 4
+        return state_size
+
+    def _map_action(self, action):
+        if action == -1:
+            return -1
+        action_idx = int(np.asarray(action).item())
+        if action_idx < 0 or action_idx >= len(self.action_mapping):
+            raise ValueError(f"Invalid action index {action_idx}, expected 0..{len(self.action_mapping) - 1}")
+        return self.action_mapping[action_idx]
+
+    def _power_mode(self, power_kw, threshold=0.5):
+        if power_kw > threshold:
+            return 1
+        if power_kw < -threshold:
+            return -1
+        return 0
+
+    def _battery_soc_delta_from_power(self, power_kw, delta_hours=0.25):
+        if power_kw >= 0.0:
+            return (power_kw * delta_hours * self.efficiency) / self.battery_capacity_kwh
+        return -(abs(power_kw) * delta_hours / self.efficiency) / self.battery_capacity_kwh
+
+    def _build_state_vector(self, normalized_load, normalized_pv, pv_utilization_ratio, user_satisfaction, ev_remaining_ratio, day_of_week):
+        state_values = [
+            self._get_electricity_price(),
+            normalized_load,
+            self.battery_soc,
+            normalized_pv,
+            self.current_hour / 23,
+            pv_utilization_ratio,
+            user_satisfaction,
+        ]
+        if self.enable_ac_load:
+            state_values.extend([
+                (self.ac_load.current_temp - 16.0) / 14.0,
+                (self.ac_load.set_temp - self.ac_load.set_temp_min) /
+                (self.ac_load.set_temp_max - self.ac_load.set_temp_min + 1e-5),
+            ])
+        state_values.append(self.ev_load.soc)
+        if self.enable_shiftable_load:
+            state_values.append(self.shiftable_power / self.max_shiftable_power)
+        if self.enable_ac_load:
+            state_values.append(self.ac_load.current_power / self.ac_load.max_power)
+        state_values.extend([
+            self.ev_load.current_power / self.ev_load.max_power,
+            ev_remaining_ratio,
+            day_of_week / 6,
+            self.current_day / max(1, self.num_days - 1),
+        ])
+        return np.array(state_values, dtype=np.float32)
+
+    def __init__(self,algo, num_days=1, user_type="resident", voltage_level="low", mode='train', verbose=False, test_index=0, lock_first_action=False, enable_ev_fallback=False, enable_shiftable_load=None, enable_ac_load=None):
         self.lock_first_action = lock_first_action  # 新增：锁定第一个动作
         self.first_step_done = False  # 标记是否完成第一个时间步
         self.verbose = verbose  # 新增verbose参数
         self.mode = mode  # 新增模式参数支持 'train'/'val'/'test' 三种模式
         self.enable_ev_fallback = enable_ev_fallback
+        if enable_shiftable_load is None:
+            enable_shiftable_load = ENABLE_SHIFTABLE_LOAD
+        self.enable_shiftable_load = bool(enable_shiftable_load)
+        if enable_ac_load is None:
+            enable_ac_load = ENABLE_AC_LOAD
+        self.enable_ac_load = bool(enable_ac_load)
         self.algo = algo  # 保存 algo 参数
         self.num_days = num_days  # 调度天数（默认7天）
         self.test_index = test_index  # 新增：测试数据索引
@@ -162,9 +239,11 @@ class CountrysideEnv(gym.Env):
 
         # 扩展状态空间：新增时间特征和天气状态
         # 定义环境的观测空间，使用 gym.spaces.Box 定义一个连续的多维空间
+        self.action_mapping = self._build_action_mapping()
+        state_size = self._build_state_size()
         self.observation_space = gym.spaces.Box(
-            low=np.array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            high=np.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+            low=np.zeros(state_size, dtype=np.float32),
+            high=np.ones(state_size, dtype=np.float32),
             dtype=np.float32
         )
         # 添加 state_dim 属性
@@ -172,6 +251,7 @@ class CountrysideEnv(gym.Env):
         # 定义环境的动作空间，使用 gym.spaces.Discrete 定义一个离散的动作空间
         self.action_space = gym.spaces.Discrete(5)  # 0: 放电, 1: 充电, 2: 调正空调设定温度, 3:调整电动汽车充放电功率, 4:调整可平移负荷
         # 添加 action_dim 属性
+        self.action_space = gym.spaces.Discrete(len(self.action_mapping))
         self.action_dim = self.action_space.n
 
         # 初始化参数
@@ -206,6 +286,10 @@ class CountrysideEnv(gym.Env):
                 self.max_discharge_power_kw * 0.25 / self.battery_capacity_kwh
         )
         # 初始化SOC（基于实际值）
+        self.ev_min_mode_duration_steps = 2
+        self.ev_switch_penalty_coef = 0.6
+        self.ev_mode = 0
+        self.ev_mode_steps = 0
         self.battery_soc = self.initial_soc  # 归一化值 # 储能电池的初始荷电状态（SOC），单位为 kWh
 
         # 时间相关参数
@@ -418,6 +502,11 @@ class CountrysideEnv(gym.Env):
         self.ac_load = AirConditioningLoad(
             max_power=15.0, min_power=0.0, response_time=3, ramp_rate=2.0, comfort_temp=26.0
         )
+        if not self.enable_ac_load:
+            self.ac_load.current_temp = self.ac_load.comfort_temp
+            self.ac_load.set_temp = self.ac_load.comfort_temp
+            self.ac_load.current_power = 0.0
+            self.ac_load.target_power = 0.0
         # 电动汽车负荷：增强调节范围，支持更大功率调节
         self.ev_load = EVLoad(
             max_power=20.0, min_power=-15.0, response_time=8, ramp_rate=1.5, soc=0.6, capacity=200.0
@@ -865,14 +954,24 @@ class CountrysideEnv(gym.Env):
     def _update_flexible_loads(self, delta_time=1):
         """更新所有柔性负荷状态（每步调用）功率、温度、SOC 等状态，并计入总负荷"""
         # 更新空调功率和温度
-        self.ac_load.update(delta_time)
-        self.ac_load.update_temperature(delta_time, outdoor_temp=self._get_outdoor_temperature())
+        if not self.enable_ac_load:
+            self.ac_load.current_temp = self.ac_load.comfort_temp
+            self.ac_load.set_temp = self.ac_load.comfort_temp
+            self.ac_load.current_power = 0.0
+            self.ac_load.target_power = 0.0
+            self.ac_load.adjust_progress = 0.0
+        else:
+            self.ac_load.update(delta_time)
+            self.ac_load.update_temperature(delta_time, outdoor_temp=self._get_outdoor_temperature())
 
         # 更新电动汽车SOC
         self.ev_load.update_soc(delta_time)
         
         # 添加可平移负荷的衰减机制，防止无限累积 - 使用更平滑的衰减
-        if self.shiftable_power > 0:
+        if not self.enable_shiftable_load:
+            self.shiftable_power = 0.0
+            self.shift_delay = 0
+        elif self.shiftable_power > 0:
             # 使用更平滑的衰减机制，每15分钟衰减20%
             decay_rate = 0.2 * delta_time  # delta_time=1对应15分钟，降低衰减率
             self.shiftable_power = max(0, self.shiftable_power * (1 - decay_rate))
@@ -883,12 +982,15 @@ class CountrysideEnv(gym.Env):
 
     def _calculate_user_satisfaction(self):
         """计算用户综合满意度"""
-        comfort_gap = max(
-            0.0,
-            abs(self.ac_load.current_temp - self.ac_load.comfort_temp) - self.ac_load.comfort_deadband
-        )
-        set_temp_gap = max(0.0, self.ac_load.set_temp - self.ac_load.comfort_temp)
-        thermal_comfort = np.exp(-0.35 * comfort_gap - 0.08 * set_temp_gap)
+        if not self.enable_ac_load:
+            thermal_comfort = 1.0
+        else:
+            comfort_gap = max(
+                0.0,
+                abs(self.ac_load.current_temp - self.ac_load.comfort_temp) - self.ac_load.comfort_deadband
+            )
+            set_temp_gap = max(0.0, self.ac_load.set_temp - self.ac_load.comfort_temp)
+            thermal_comfort = np.exp(-0.35 * comfort_gap - 0.08 * set_temp_gap)
         # 根据时段动态调整权重
         if self._is_peak_hour():
             # 高峰时段：降低热舒适度权重，优先保障供电
@@ -1145,11 +1247,15 @@ class CountrysideEnv(gym.Env):
         if self.current_step == 0:
             action = -1  # 0时刻强制保持动作
         # 初始化 done 变量
+        if action != -1:
+            action = self._map_action(action)
         done = False
         # 初始化 valley_bonus 和 peak_penalty
         peak_penalty = 0
         valley_bonus = 0
         reward = 0  # 新增：初始化 reward
+        battery_power_change_penalty = 0.0
+        ev_switch_penalty = 0.0
         # 执行负荷调整动作
         # 保存当前负荷用于计算调整量
         previous_load = self.load_demand
@@ -1186,7 +1292,7 @@ class CountrysideEnv(gym.Env):
                     self.reference_ev_energy - self.actual_ev_energy_charged
                 )
         # === 处理延迟负荷的恢复 柔性负荷更新与延迟恢复===
-        if self.shift_delay > 0:
+        if self.enable_shiftable_load and self.shift_delay > 0:
             self.shift_delay -= 1
             if self.shift_delay == 0:
                 # 延迟结束后恢复负荷
@@ -1479,24 +1585,67 @@ class CountrysideEnv(gym.Env):
                         0.4 * price_ratio + 0.6 * battery_net_load_ratio
                     )
 
-        outdoor_temp = self._get_outdoor_temperature()
-        if action == 2:
-            ac_set_temp_delta = self.ac_load.adjust_set_temp()
+        pv_battery_charge_kw = float(battery_charge_from_pv)
+        controllable_battery_power_kw = battery_power_kw - pv_battery_charge_kw
+        prev_battery_dispatch_kw = getattr(self, 'prev_battery_dispatch_power_kw', 0.0)
+        dispatch_delta_kw = controllable_battery_power_kw - prev_battery_dispatch_kw
+        if abs(dispatch_delta_kw) > self.battery_dispatch_ramp_limit_kw:
+            smoothed_dispatch_kw = (
+                prev_battery_dispatch_kw +
+                np.sign(dispatch_delta_kw) * self.battery_dispatch_ramp_limit_kw
+            )
         else:
-            self.ac_load.recover_set_temp()
+            smoothed_dispatch_kw = controllable_battery_power_kw
 
-        ac_target_power = self.ac_load.compute_target_power(ac_set_temp_delta)
-        if hasattr(self, 'prev_ac_power'):
-            alpha = 0.35
-            ac_target_power = alpha * ac_target_power + (1 - alpha) * self.prev_ac_power
-            max_change = self.ac_load.max_power * 0.2
-            power_diff = ac_target_power - self.prev_ac_power
-            if abs(power_diff) > max_change:
-                ac_target_power = self.prev_ac_power + np.sign(power_diff) * max_change
-        self.prev_ac_power = ac_target_power
-        self.ac_load.set_target(ac_target_power)
+        dispatch_adjustment_kw = smoothed_dispatch_kw - controllable_battery_power_kw
+        if abs(dispatch_adjustment_kw) > 1e-6:
+            original_soc_delta = self._battery_soc_delta_from_power(controllable_battery_power_kw)
+            smoothed_soc_delta = self._battery_soc_delta_from_power(smoothed_dispatch_kw)
+            self.battery_soc = np.clip(
+                self.battery_soc + (smoothed_soc_delta - original_soc_delta),
+                0.15,
+                0.85
+            )
+            net_load += dispatch_adjustment_kw
 
-        if action == 2:
+            original_discharge_kw = max(0.0, -controllable_battery_power_kw)
+            smoothed_discharge_kw = max(0.0, -smoothed_dispatch_kw)
+            if original_discharge_kw > 1e-6:
+                battery_discharge_reward *= smoothed_discharge_kw / original_discharge_kw
+
+        battery_power_kw = pv_battery_charge_kw + smoothed_dispatch_kw
+        battery_power_change_penalty = -self.battery_power_change_penalty_coef * abs(
+            smoothed_dispatch_kw - prev_battery_dispatch_kw
+        )
+        self.prev_battery_dispatch_power_kw = smoothed_dispatch_kw
+
+        outdoor_temp = self._get_outdoor_temperature()
+        if not self.enable_ac_load:
+            self.ac_load.current_temp = self.ac_load.comfort_temp
+            self.ac_load.set_temp = self.ac_load.comfort_temp
+            self.ac_load.current_power = 0.0
+            self.ac_load.target_power = 0.0
+            ac_target_power = 0.0
+            if hasattr(self, 'prev_ac_power'):
+                self.prev_ac_power = 0.0
+        else:
+            if action == 2:
+                ac_set_temp_delta = self.ac_load.adjust_set_temp()
+            else:
+                self.ac_load.recover_set_temp()
+
+            ac_target_power = self.ac_load.compute_target_power(ac_set_temp_delta)
+            if hasattr(self, 'prev_ac_power'):
+                alpha = 0.35
+                ac_target_power = alpha * ac_target_power + (1 - alpha) * self.prev_ac_power
+                max_change = self.ac_load.max_power * 0.2
+                power_diff = ac_target_power - self.prev_ac_power
+                if abs(power_diff) > max_change:
+                    ac_target_power = self.prev_ac_power + np.sign(power_diff) * max_change
+            self.prev_ac_power = ac_target_power
+            self.ac_load.set_target(ac_target_power)
+
+        if action == 2 and self.enable_ac_load:
             ac_peak_support_reward = 0.8 * (0.7 * battery_net_load_ratio + 0.3 * price_ratio)
 
         if False and action == 2:  # 调整空调设定温度 - 强化削峰填谷逻辑
@@ -1626,9 +1775,10 @@ class CountrysideEnv(gym.Env):
 
             pv_high_ratio = 0.50
             pv_mid_ratio = 0.15
-            eta_L = 0.10
-            ev_discharge_soc_threshold = 0.50
-            k_discharge = 0.50
+            # Relax V2G gating so EVs participate in peak shaving more often.
+            eta_L = 0.05
+            ev_discharge_soc_threshold = 0.40
+            k_discharge = 0.75
 
             ev_available = True
             if hasattr(self, 'ev_connection_mask'):
@@ -1689,7 +1839,7 @@ class CountrysideEnv(gym.Env):
 
                     # 如果当前充电任务并不紧迫，则优先切到V2G放电模式削峰。
                     # slack > 0 表示当前进度不落后，可让出部分能量窗口。
-                    if discharge_limit > 0.5 and slack > -0.05:
+                    if discharge_limit > 0.5 and slack > -0.15:
                         discharge_strength = max(0.35, k_discharge + 0.25 * net_load_ratio)
                         target_power_discharge = -min(
                             discharge_limit,
@@ -1764,7 +1914,29 @@ class CountrysideEnv(gym.Env):
                     target_power = real_ev_load[current_time_step]
                 else:
                     target_power = 0.0
-            
+
+            prev_ev_mode = getattr(self, 'ev_mode', 0)
+            prev_ev_mode_steps = getattr(self, 'ev_mode_steps', 0)
+            desired_ev_mode = self._power_mode(target_power)
+            if (
+                prev_ev_mode != 0 and
+                desired_ev_mode != 0 and
+                desired_ev_mode != prev_ev_mode and
+                prev_ev_mode_steps < self.ev_min_mode_duration_steps
+            ):
+                target_power = getattr(self, 'prev_ev_power', self.ev_load.current_power)
+                desired_ev_mode = self._power_mode(target_power)
+
+            final_ev_mode = self._power_mode(target_power)
+            if prev_ev_mode != 0 and final_ev_mode != 0 and final_ev_mode != prev_ev_mode:
+                ev_switch_penalty = -self.ev_switch_penalty_coef
+
+            if final_ev_mode == prev_ev_mode:
+                self.ev_mode_steps = prev_ev_mode_steps + (1 if final_ev_mode != 0 else 0)
+            else:
+                self.ev_mode = final_ev_mode
+                self.ev_mode_steps = 1 if final_ev_mode != 0 else 0
+
             self.ev_load.set_target(target_power)
 
         elif action == 4:  # 调整可平移负荷 - 强化削峰填谷逻辑
@@ -1873,6 +2045,12 @@ class CountrysideEnv(gym.Env):
                 self.prev_shift_power = self.shiftable_power
             else:
                 self.shift_delay = 4  # 延迟时间（步数）- 减少延迟，提高响应速度
+
+        if action == 4 and not self.enable_shiftable_load:
+            self.shiftable_power = 0.0
+            self.shift_delay = 0
+            if hasattr(self, 'prev_shift_power'):
+                self.prev_shift_power = 0.0
 
         # ==================== Fallback: DDQN/PPO???EV???? ====================
         if self.enable_ev_fallback and action != 3 and self.algo in ["dueling_dqn", "ppo"]:
@@ -2243,6 +2421,8 @@ class CountrysideEnv(gym.Env):
             max(0.0, self.ac_load.comfort_temp_min - self.ac_load.current_temp)
         )
         ac_comfort_penalty = -(0.8 * ac_temp_violation + 1.2 * ac_range_violation)
+        if not self.enable_ac_load:
+            ac_comfort_penalty = 0.0
         # ================================================================
         
         # 整合多目标奖励 - 使用算法特定权重，包含柔性负荷削峰填谷奖励
@@ -2266,9 +2446,11 @@ class CountrysideEnv(gym.Env):
                 low_pv_evening_penalty +
                 battery_discharge_reward +
                 battery_missed_discharge_penalty +
+                battery_power_change_penalty +
                 ac_peak_support_reward +
                 ac_comfort_penalty +
-                ev_action_encouragement  # 新增：鼓励选择action==3的奖励
+                ev_action_encouragement +
+                ev_switch_penalty
         )
 
         # 增加Transformer特有的奖励加成
@@ -2327,6 +2509,14 @@ class CountrysideEnv(gym.Env):
         ])
 
         # === 正确初始化状态历史缓冲区 ===
+        state = self._build_state_vector(
+            normalized_load,
+            normalized_pv,
+            pv_utilization_ratio,
+            user_satisfaction,
+            ev_remaining_ratio,
+            day_of_week,
+        )
         self.battery_power_kw = battery_power_kw
         self.state_history.append(state.copy())
         self.current_step += 1 # 当前步数加 1
@@ -2395,6 +2585,11 @@ class CountrysideEnv(gym.Env):
             self.prev_shift_power = 0.0
         if hasattr(self, 'prev_flexible_power'):
             self.prev_flexible_power = 0.0
+        self.prev_battery_dispatch_power_kw = 0.0
+        self.battery_dispatch_ramp_limit_kw = 15.0
+        self.battery_power_change_penalty_coef = 0.03
+        self.ev_mode = 0
+        self.ev_mode_steps = 0
         self.current_step = 0  # 重置当前步数为 0
         self.current_hour = 0  # 重置当前小时数为 8
 
@@ -2533,6 +2728,14 @@ class CountrysideEnv(gym.Env):
 
         # === 正确重置状态历史缓冲区 ===
         # 清空历史缓冲区并用初始状态填充
+        initial_state = self._build_state_vector(
+            np.clip((self.load_demand - self.normalization_min) / (self.normalization_max - self.normalization_min + 1e-5), 0.0, 1.0),
+            np.clip((self._get_pv_output() - self.pv_min) / (self.pv_max - self.pv_min + 1e-5), 0.0, 1.0),
+            pv_utilization_ratio,
+            user_satisfaction,
+            ev_remaining_ratio,
+            0.0,
+        )
         self.state_history.clear()
         for _ in range(self.state_history_size):
             self.state_history.append(initial_state.copy())
@@ -2561,19 +2764,45 @@ class CountrysideEnv(gym.Env):
         """更新所有柔性负荷的状态"""
         if delta_time == 0:
             # 立即更新到目标功率（用于动作执行后立即生效）
-            self.ac_load.current_power = self.ac_load.target_power
+            if self.enable_ac_load:
+                self.ac_load.current_power = self.ac_load.target_power
+            else:
+                self.ac_load.current_temp = self.ac_load.comfort_temp
+                self.ac_load.set_temp = self.ac_load.comfort_temp
+                self.ac_load.current_power = 0.0
+                self.ac_load.target_power = 0.0
+                self.ac_load.adjust_progress = 0.0
             self.ev_load.current_power = self.ev_load.target_power
+            if not self.enable_shiftable_load:
+                self.shiftable_power = 0.0
+                self.shift_delay = 0
             # 可平移负荷已经是当前值，不需要更新
         else:
             # 正常更新（渐进式调整）
-            self.ac_load.update(delta_time)
-            self.ac_load.update_temperature(delta_time, self._get_outdoor_temperature())
+            if self.enable_ac_load:
+                self.ac_load.update(delta_time)
+                self.ac_load.update_temperature(delta_time, self._get_outdoor_temperature())
+            else:
+                self.ac_load.current_temp = self.ac_load.comfort_temp
+                self.ac_load.set_temp = self.ac_load.comfort_temp
+                self.ac_load.current_power = 0.0
+                self.ac_load.target_power = 0.0
+                self.ac_load.adjust_progress = 0.0
             
             # 更新电动汽车负荷
             self.ev_load.update(delta_time)
             self.ev_load.update_soc(delta_time)
             
             # 可平移负荷不需要更新，直接使用当前值
+
+            if not self.enable_shiftable_load:
+                self.shiftable_power = 0.0
+                self.shift_delay = 0
+            elif self.shiftable_power > 0:
+                decay_rate = 0.2 * delta_time
+                self.shiftable_power = max(0, self.shiftable_power * (1 - decay_rate))
+            if self.shiftable_power > self.max_shiftable_power:
+                self.shiftable_power = self.max_shiftable_power
 
     def get_system_status(self):
         return {

@@ -63,16 +63,14 @@ class BaselineTrainer:
                 base_load = env.charging_data.iloc[actual_charge_idx, 1 + current_step_idx]
                 
                 # 修复：记录总负荷（基础负荷 + 柔性负荷）
-                total_flexible_power = (env.ac_load.current_power +
-                                       env.ev_load.current_power +
-                                       env.shiftable_power)
-                total_load = base_load + total_flexible_power
+                total_load = base_load + env.ev_load.current_power
                 
                 before_loads.append(total_load)  # 修复：记录总负荷而不是只记录基础负荷
                 before_pvs.append(raw_pv)
                 before_socs.append(env.battery_soc)
                 before_pv_util.append(env._get_pv_utilization_ratio())
                 before_prices.append(env._get_electricity_price())
+                all_battery_powers.append(env.battery_power_kw)
                 
                 # 修复：直接从real_ev_data获取真实EV负荷（Baseline不调控EV）
                 ev_power = 0.0
@@ -91,7 +89,6 @@ class BaselineTrainer:
                     action = -1
                 
                 next_state, _, done, _ = env.step(action)
-                all_battery_powers.append(env.battery_power_kw)
             
             # 获取基础负荷（从环境历史记录中）
             if hasattr(env, 'base_load_history') and len(env.base_load_history) > 0:

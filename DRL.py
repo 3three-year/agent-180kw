@@ -122,6 +122,16 @@ class DuelingDDQN:
             action = np.random.choice(self.action_space)
         return action
 
+    def _default_action(self):
+        return self.action_space[0] if self.action_space else 0
+
+    def _flexible_action_candidates(self):
+        flexible_actions = [action for action in self.action_space if action >= 2]
+        return flexible_actions if flexible_actions else [self._default_action()]
+
+    def _choose_flexible_action(self):
+        return int(np.random.choice(self._flexible_action_candidates()))
+
     def decrement_epsilon(self):
         self.epsilon = max(self.eps_min, self.epsilon - self.eps_dec)
 
@@ -155,7 +165,6 @@ class DuelingDDQN:
         self.q_eval.optimizer.step()
         self.update_network_parameters()
         self.decrement_epsilon()
-
     def save_models(self, episode):
         os.makedirs(os.path.join(self.checkpoint_dir, 'Q_eval'), exist_ok=True)
         os.makedirs(os.path.join(self.checkpoint_dir, 'Q_target'), exist_ok=True)
@@ -455,7 +464,7 @@ class TDuelingDDQN(DuelingDDQN):
             return action
         
         # 完全没有状态时保持
-        return 2
+        return self._default_action()
         
         # 原有模型推理逻辑（暂时注释掉，确保使用启发式策略）
         # # 确保有足够状态组成序列
@@ -757,6 +766,76 @@ class TDuelingDDQN(DuelingDDQN):
             return np.random.choice([2, 3, 4])
         else:
             return 2  # 10%概率保持
+def _safe_tduelingddqn_heuristic_action_selection(self, state_list):
+    default_action = self._default_action()
+    flexible_actions = self._flexible_action_candidates()
+
+    if not state_list:
+        return default_action
+
+    long_history = state_list[-min(32, len(state_list)):]
+    recent_states = state_list[-min(12, len(state_list)):]
+    current_state = state_list[-1]
+
+    load = current_state[0] if len(current_state) > 0 else 1.0
+    pv = current_state[1] if len(current_state) > 1 else 0.0
+    soc = current_state[2] if len(current_state) > 2 else 0.5
+
+    loads_trend = [s[0] for s in recent_states if len(s) > 0]
+    long_avg_load = np.mean([s[0] for s in long_history if len(s) > 0]) if long_history else load
+    long_avg_pv = np.mean([s[1] for s in long_history if len(s) > 1]) if long_history else pv
+
+    load_increasing = len(loads_trend) > 1 and loads_trend[-1] > loads_trend[0]
+    time_step = len(self.state_buffer) % 96
+    hour = time_step // 4
+    current_net_load = max(load - pv, 0.0)
+    price_ratio = 1.0 if (8 <= hour < 11 or 18 <= hour < 22) else (0.0 if (23 <= hour or hour < 7) else 0.5)
+
+    if 0 in self.action_space and soc > 0.40 and current_net_load > long_avg_load * 1.05 and price_ratio > 0.55:
+        if np.random.random() < 0.70:
+            return 0
+
+    if 1 in self.action_space and soc < 0.25:
+        if (23 <= hour or hour < 7 or pv > max(0.15, long_avg_pv * 1.1)) and np.random.random() < 0.75:
+            return 1
+
+    if flexible_actions:
+        load_peak = load > long_avg_load * 1.02 or load_increasing or current_net_load > long_avg_load * 1.05
+        load_valley = load < long_avg_load * 0.95
+        pv_high = pv > max(0.10, long_avg_pv * 1.10)
+        pv_low = pv < long_avg_pv * 0.70
+
+        if load_peak and np.random.random() < 0.95:
+            return self._choose_flexible_action()
+
+        if load_valley and (pv_high or hour >= 22 or hour <= 6) and np.random.random() < 0.85:
+            return self._choose_flexible_action()
+
+        if pv_high and load < long_avg_load * 1.15 and np.random.random() < 0.85:
+            return self._choose_flexible_action()
+
+        if pv_low and load > long_avg_load * 1.05 and np.random.random() < 0.90:
+            return self._choose_flexible_action()
+
+        if hasattr(self, '_last_actions') and len(self._last_actions) >= 5:
+            used_flexible = [a for a in self._last_actions if a in flexible_actions]
+            if len(used_flexible) / len(self._last_actions) < 0.60 and np.random.random() < 0.80:
+                return self._choose_flexible_action()
+
+    if 0 in self.action_space and soc > 0.30 and current_net_load > long_avg_load * 1.02 and np.random.random() < 0.55:
+        return 0
+
+    if 1 in self.action_space and soc < 0.85 and current_net_load < long_avg_load * 0.90 and np.random.random() < 0.55:
+        return 1
+
+    if np.random.random() < 0.85:
+        return default_action
+    return int(np.random.choice(self.action_space))
+
+
+TDuelingDDQN._heuristic_action_selection = _safe_tduelingddqn_heuristic_action_selection
+
+
 class AblationTransformerDuelingDeepQNetwork(nn.Module):
     """消融版Transformer网络（移除自注意力机制）"""
 
@@ -1154,3 +1233,31 @@ class AblationTDuelingDDQN(DuelingDDQN):
         # 更新目标网络和探索率
         self.update_network_parameters()
         self.decrement_epsilon()
+_original_tduelingddqn_choose_action = TDuelingDDQN.choose_action
+
+
+def _safe_tduelingddqn_choose_action(self, observation, isTrain=True):
+    action = int(_original_tduelingddqn_choose_action(self, observation, isTrain=isTrain))
+    if action in self.action_space:
+        return action
+    if action >= 2:
+        return self._choose_flexible_action()
+    return self._default_action()
+
+
+TDuelingDDQN.choose_action = _safe_tduelingddqn_choose_action
+
+
+_original_ablation_tduelingddqn_choose_action = AblationTDuelingDDQN.choose_action
+
+
+def _safe_ablation_tduelingddqn_choose_action(self, observation, isTrain=True):
+    action = int(_original_ablation_tduelingddqn_choose_action(self, observation, isTrain=isTrain))
+    if action in self.action_space:
+        return action
+    if action >= 2:
+        return self._choose_flexible_action()
+    return self._default_action()
+
+
+AblationTDuelingDDQN.choose_action = _safe_ablation_tduelingddqn_choose_action

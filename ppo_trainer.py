@@ -136,9 +136,7 @@ class PPOTrainer:
             state = env.reset()
             
             # 统一柔性负荷初始状态
-            env.ac_load.current_temp = 25.0
             env.ev_load.soc = 0.6
-            env.shiftable_power = 0.0
             env.prev_soc = env.battery_soc
             
             done = False
@@ -148,22 +146,21 @@ class PPOTrainer:
             while not done:
                 step_count += 1
                 raw_pv = env._get_pv_output()
-                total_flexible_power = (env.ac_load.current_power +
-                                        env.ev_load.current_power +
-                                        env.shiftable_power)
+                ev_power = env.ev_load.current_power
                 # 修复：使用charge_indices正确映射到实际数据索引
                 current_step_idx = env.current_step % 96
                 actual_charge_idx = env.charge_indices[env.current_day]
                 real_base_load = env.charging_data.iloc[actual_charge_idx, 1 + current_step_idx]
-                total_load = real_base_load + total_flexible_power
+                total_load = real_base_load + ev_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
                 daily_socs.append(env.battery_soc)
                 daily_pv_util.append(env._get_pv_utilization_ratio())
                 daily_prices.append(env._get_electricity_price())
+                daily_battery_powers.append(env.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(env.ev_load.current_power)
+                daily_ev_loads.append(ev_power)
                 
                 # 执行动作
                 if step_count == 1:
@@ -171,7 +168,6 @@ class PPOTrainer:
                 else:
                     action, _ = model.predict(state, deterministic=True)
                 next_state, _, done, _ = env.step(action)
-                daily_battery_powers.append(env.battery_power_kw)
                 
                 if step_count >= max_steps:
                     done = True
