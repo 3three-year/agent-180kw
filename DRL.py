@@ -332,8 +332,8 @@ class TDuelingDDQN(DuelingDDQN):
             gamma=gamma,
             tau=tau,
             eps_dec=eps_dec,
-            max_size=max_size,
-            batch_size=batch_size,
+            max_size=8,
+            batch_size=8,
             use_attention=False  # 不使用原始注意力机制
         )
 
@@ -374,10 +374,10 @@ class TDuelingDDQN(DuelingDDQN):
         self.mem_size = max_size
         self.batch_size = batch_size
         self.mem_cnt = 0
-        self.state_memory = np.zeros((self.mem_size, self.raw_state_dim))
-        self.action_memory = np.zeros((self.mem_size,))
-        self.reward_memory = np.zeros((self.mem_size,))
-        self.next_state_memory = np.zeros((self.mem_size, self.raw_state_dim))
+        self.state_memory = np.zeros((self.mem_size, self.raw_state_dim), dtype=np.float32)
+        self.action_memory = np.zeros((self.mem_size,), dtype=np.int64)
+        self.reward_memory = np.zeros((self.mem_size,), dtype=np.float32)
+        self.next_state_memory = np.zeros((self.mem_size, self.raw_state_dim), dtype=np.float32)
         self.terminal_memory = np.zeros((self.mem_size,), dtype=bool)
 
     def remember(self, state, action, reward, state_, done):

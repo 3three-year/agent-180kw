@@ -1,6 +1,7 @@
 import numpy as np
 import torch as T
 import os
+import csv
 import json  # 添加缺失的导入
 import torch.optim as optim  # 添加这一行
 from tqdm import tqdm
@@ -9,6 +10,70 @@ from DRL import DuelingDDQN
 from DRL import TDuelingDDQN
 from DRL import AblationTDuelingDDQN
 from rural_env import CountrysideEnv
+
+
+def build_action_trace_row(env, state, day_idx, test_idx, time_step, action,
+                           base_load, pv_output, ev_charge_power):
+    if action < 0:
+        battery_action, ev_action, v2g_action = -1, -1, -1
+    else:
+        battery_action, ev_action, v2g_action = env._decode_joint_action(action)
+    reference_energy = getattr(env, 'reference_ev_energy', 0.0)
+    actual_completion = (
+        getattr(env, 'actual_ev_energy_charged', 0.0) / reference_energy
+        if reference_energy > 1e-6 else 0.0
+    )
+    expected_completion = (
+        env._expected_ev_completion(time_step)
+        if reference_energy > 1e-6 else 0.0
+    )
+    flat_state = np.asarray(state).reshape(-1)
+    return {
+        'day_index': day_idx,
+        'test_index': test_idx,
+        'time_step': time_step,
+        'hour': time_step / 4.0,
+        'action': int(action),
+        'battery_action': int(battery_action),
+        'ev_action': int(ev_action),
+        'v2g_action': int(v2g_action),
+        'price': float(env._get_electricity_price()),
+        'base_load_kw': float(base_load),
+        'pv_kw': float(pv_output),
+        'battery_soc': float(env.battery_soc),
+        'v2g_soc': float(getattr(env, 'v2g_soc', 0.0)),
+        'ev_power_kw': float(ev_charge_power),
+        'controlled_ev_power_kw': float(max(0.0, env.ev_load.current_power)),
+        'uncontrolled_ev_power_kw': float(env._get_uncontrolled_ev_power(time_step)),
+        'ev_target_power_kw': float(env.ev_load.target_power),
+        'ev_remaining_kwh': float(getattr(env, 'remaining_ev_energy', 0.0)),
+        'ev_reference_kwh': float(reference_energy),
+        'ev_actual_completion': float(actual_completion),
+        'ev_expected_completion': float(expected_completion),
+        'ev_completion_gap': float(expected_completion - actual_completion),
+        'ev_conn_ratio': float(
+            env.ev_connection_ratio[time_step]
+            if hasattr(env, 'ev_connection_ratio') else 1.0
+        ),
+        'v2g_discharge_kw': float(getattr(env, 'v2g_discharge_power_kw', 0.0)),
+        'v2g_charge_kw': float(getattr(env, 'v2g_charge_power_kw', 0.0)),
+        'battery_power_kw': float(env.battery_power_kw),
+        'state_0_price': float(flat_state[0]) if flat_state.size > 0 else 0.0,
+        'state_1_load': float(flat_state[1]) if flat_state.size > 1 else 0.0,
+        'state_3_pv': float(flat_state[3]) if flat_state.size > 3 else 0.0,
+        'state_4_time': float(flat_state[4]) if flat_state.size > 4 else 0.0,
+    }
+
+
+def save_action_trace_rows(output_dir, filename, rows):
+    if not rows:
+        return
+    path = os.path.join(output_dir, filename)
+    with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"   Saved action trace: {path} ({len(rows)} rows)")
 from utils import plot_daily_profile, plot_combined_curves, plot_soc_comparison, plot_pv_utilization_comparison
 
 
@@ -157,10 +222,16 @@ class DuelingDDQNTrainer:
             'prices': []
         }
         all_ev_loads = []  # 新增：收集EV负荷数据
+        all_ev_completion_actual = []
+        all_ev_completion_expected = []
+        all_v2g_discharge_powers = []
+        all_v2g_charge_powers = []
         all_battery_powers = []  # 新增：收集储能原始功率数据
+        action_trace_rows = []
         
         # 测试多个单日
         print(f"\n开始测试 {num_test_days} 个单日...")
+
         for day_idx in range(num_test_days):
             # 使用统一的测试索引
             current_test_idx = test_index + day_idx
@@ -180,6 +251,10 @@ class DuelingDDQNTrainer:
             # 每日测试数据
             daily_loads, daily_pvs, daily_socs, daily_pv_util, daily_prices = [], [], [], [], []
             daily_ev_loads = []  # 新增：每日EV负荷
+            daily_ev_completion_actual = []
+            daily_ev_completion_expected = []
+            daily_v2g_discharge_powers = []
+            daily_v2g_charge_powers = []
             daily_battery_powers = []  # 新增：每日储能功率
             
             state = env_ddqn.reset()
@@ -202,8 +277,12 @@ class DuelingDDQNTrainer:
                 current_day_idx = env_ddqn.test_date_index % len(env_ddqn.charging_values)
                 current_step_idx = env_ddqn.current_step % 96
                 real_base_load = env_ddqn.charging_values[current_day_idx][current_step_idx]
-                ev_power = env_ddqn.ev_load.current_power
-                total_load = real_base_load + ev_power
+                ev_charge_power = (
+                    env_ddqn._get_uncontrolled_ev_power(current_step_idx) +
+                    max(0.0, env_ddqn.ev_load.current_power)
+                )
+                v2g_net_power = getattr(env_ddqn, 'v2g_net_power_kw', 0.0)
+                total_load = real_base_load + ev_charge_power + v2g_net_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -212,13 +291,30 @@ class DuelingDDQNTrainer:
                 daily_prices.append(env_ddqn._get_electricity_price())
                 daily_battery_powers.append(env_ddqn.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(ev_power)
+                daily_ev_loads.append(ev_charge_power)
+                reference_energy = getattr(env_ddqn, 'reference_ev_energy', 0.0)
+                if reference_energy > 1e-6:
+                    daily_ev_completion_actual.append(
+                        getattr(env_ddqn, 'actual_ev_energy_charged', 0.0) / reference_energy
+                    )
+                    daily_ev_completion_expected.append(
+                        env_ddqn._expected_ev_completion(current_step_idx)
+                    )
+                else:
+                    daily_ev_completion_actual.append(0.0)
+                    daily_ev_completion_expected.append(0.0)
+                daily_v2g_discharge_powers.append(getattr(env_ddqn, 'v2g_discharge_power_kw', 0.0))
+                daily_v2g_charge_powers.append(getattr(env_ddqn, 'v2g_charge_power_kw', 0.0))
                 
                 # 执行动作
                 if step_count == 1:
                     action = -1
                 else:
                     action = agent_ddqn.choose_action(state, isTrain=False)
+                action_trace_rows.append(build_action_trace_row(
+                    env_ddqn, state, day_idx, current_test_idx, current_step_idx,
+                    action, real_base_load, raw_pv, ev_charge_power
+                ))
                 next_state, _, done, _ = env_ddqn.step(action)
                 
                 if step_count >= max_steps:
@@ -234,6 +330,10 @@ class DuelingDDQNTrainer:
             all_test_results['pv_util'].extend(daily_pv_util)
             all_test_results['prices'].extend(daily_prices)
             all_ev_loads.extend(daily_ev_loads)  # 新增：保存EV负荷
+            all_ev_completion_actual.extend(daily_ev_completion_actual)
+            all_ev_completion_expected.extend(daily_ev_completion_expected)
+            all_v2g_discharge_powers.extend(daily_v2g_discharge_powers)
+            all_v2g_charge_powers.extend(daily_v2g_charge_powers)
             all_battery_powers.extend(daily_battery_powers)
             
             if (day_idx + 1) % 5 == 0:
@@ -244,7 +344,12 @@ class DuelingDDQNTrainer:
         
         # 保存EV负荷数据
         np.save(os.path.join(self.output_dir, "ddqn_ev_loads.npy"), all_ev_loads)
+        np.save(os.path.join(self.output_dir, "ddqn_ev_completion_actual.npy"), all_ev_completion_actual)
+        np.save(os.path.join(self.output_dir, "ddqn_ev_completion_expected.npy"), all_ev_completion_expected)
+        np.save(os.path.join(self.output_dir, "ddqn_v2g_discharge_powers.npy"), all_v2g_discharge_powers)
+        np.save(os.path.join(self.output_dir, "ddqn_v2g_charge_powers.npy"), all_v2g_charge_powers)
         np.save(os.path.join(self.output_dir, "ddqn_battery_powers.npy"), all_battery_powers)
+        save_action_trace_rows(self.output_dir, "ddqn_action_trace.csv", action_trace_rows)
         print(f"   已保存DDQN的EV负荷数据: {len(all_ev_loads)}个时间点")
         
         return (all_test_results['loads'], all_test_results['pvs'], 
@@ -581,8 +686,13 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             'base_loads': []
         }
         all_ev_loads = []
+        all_ev_completion_actual = []
+        all_ev_completion_expected = []
+        all_v2g_discharge_powers = []
+        all_v2g_charge_powers = []
         all_battery_powers = []  # 新增：收集储能原始功率数据
         
+        action_trace_rows = []
         max_steps = 96  # 单日96步
         
         for day_idx in range(num_test_days):
@@ -602,6 +712,10 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             daily_loads, daily_pvs, daily_socs = [], [], []
             daily_pv_util, daily_prices, daily_base_loads = [], [], []
             daily_ev_loads = []
+            daily_ev_completion_actual = []
+            daily_ev_completion_expected = []
+            daily_v2g_discharge_powers = []
+            daily_v2g_charge_powers = []
             daily_battery_powers = []  # 新增：每日储能功率
             
             state = env_tdqn.reset()
@@ -620,8 +734,12 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 current_day_idx = env_tdqn.test_date_index % len(env_tdqn.charging_values)
                 current_step_idx = env_tdqn.current_step % 96
                 real_base_load = env_tdqn.charging_values[current_day_idx][current_step_idx]
-                ev_power = env_tdqn.ev_load.current_power
-                total_load = real_base_load + ev_power
+                ev_charge_power = (
+                    env_tdqn._get_uncontrolled_ev_power(current_step_idx) +
+                    max(0.0, env_tdqn.ev_load.current_power)
+                )
+                v2g_net_power = getattr(env_tdqn, 'v2g_net_power_kw', 0.0)
+                total_load = real_base_load + ev_charge_power + v2g_net_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -631,13 +749,30 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
                 daily_base_loads.append(real_base_load)
                 daily_battery_powers.append(env_tdqn.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(ev_power)
+                daily_ev_loads.append(ev_charge_power)
+                reference_energy = getattr(env_tdqn, 'reference_ev_energy', 0.0)
+                if reference_energy > 1e-6:
+                    daily_ev_completion_actual.append(
+                        getattr(env_tdqn, 'actual_ev_energy_charged', 0.0) / reference_energy
+                    )
+                    daily_ev_completion_expected.append(
+                        env_tdqn._expected_ev_completion(current_step_idx)
+                    )
+                else:
+                    daily_ev_completion_actual.append(0.0)
+                    daily_ev_completion_expected.append(0.0)
+                daily_v2g_discharge_powers.append(getattr(env_tdqn, 'v2g_discharge_power_kw', 0.0))
+                daily_v2g_charge_powers.append(getattr(env_tdqn, 'v2g_charge_power_kw', 0.0))
                 
                 # 执行动作
                 if step_count == 1:
                     action = -1
                 else:
                     action = agent_tdqn.choose_action(state, isTrain=False)
+                action_trace_rows.append(build_action_trace_row(
+                    env_tdqn, state, day_idx, current_test_idx, current_step_idx,
+                    action, real_base_load, raw_pv, ev_charge_power
+                ))
                 next_state, _, done, _ = env_tdqn.step(action)
                 state = next_state
             
@@ -649,6 +784,10 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
             all_test_results['prices'].extend(daily_prices)
             all_test_results['base_loads'].extend(daily_base_loads)
             all_ev_loads.extend(daily_ev_loads)  # 新增：保存EV负荷
+            all_ev_completion_actual.extend(daily_ev_completion_actual)
+            all_ev_completion_expected.extend(daily_ev_completion_expected)
+            all_v2g_discharge_powers.extend(daily_v2g_discharge_powers)
+            all_v2g_charge_powers.extend(daily_v2g_charge_powers)
             all_battery_powers.extend(daily_battery_powers)
             
             if (day_idx + 1) % 10 == 0:
@@ -659,7 +798,12 @@ class TDuelingDDQNTrainer(DuelingDDQNTrainer):
         
         # 保存EV负荷数据
         np.save(os.path.join(self.output_dir, "t_ddqn_ev_loads.npy"), all_ev_loads)
+        np.save(os.path.join(self.output_dir, "t_ddqn_ev_completion_actual.npy"), all_ev_completion_actual)
+        np.save(os.path.join(self.output_dir, "t_ddqn_ev_completion_expected.npy"), all_ev_completion_expected)
+        np.save(os.path.join(self.output_dir, "t_ddqn_v2g_discharge_powers.npy"), all_v2g_discharge_powers)
+        np.save(os.path.join(self.output_dir, "t_ddqn_v2g_charge_powers.npy"), all_v2g_charge_powers)
         np.save(os.path.join(self.output_dir, "t_ddqn_battery_powers.npy"), all_battery_powers)
+        save_action_trace_rows(self.output_dir, "t_ddqn_action_trace.csv", action_trace_rows)
         print(f"   已保存T-DDQN的EV负荷数据: {len(all_ev_loads)}个时间点")
         
         return (all_test_results['loads'], all_test_results['pvs'], 
@@ -895,6 +1039,10 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
             'base_loads': []
         }
         all_ev_loads = []
+        all_ev_completion_actual = []
+        all_ev_completion_expected = []
+        all_v2g_discharge_powers = []
+        all_v2g_charge_powers = []
         all_battery_powers = []
 
         max_steps = 96
@@ -913,6 +1061,10 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
             daily_loads, daily_pvs, daily_socs = [], [], []
             daily_pv_util, daily_prices, daily_base_loads = [], [], []
             daily_ev_loads = []
+            daily_ev_completion_actual = []
+            daily_ev_completion_expected = []
+            daily_v2g_discharge_powers = []
+            daily_v2g_charge_powers = []
             daily_battery_powers = []
 
             state = env_adqn.reset()
@@ -932,8 +1084,12 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
                 current_day_idx = env_adqn.test_date_index % len(env_adqn.charging_values)
                 current_step_idx = env_adqn.current_step % 96
                 real_base_load = env_adqn.charging_values[current_day_idx][current_step_idx]
-                ev_power = env_adqn.ev_load.current_power
-                total_load = real_base_load + ev_power
+                ev_charge_power = (
+                    env_adqn._get_uncontrolled_ev_power(current_step_idx) +
+                    max(0.0, env_adqn.ev_load.current_power)
+                )
+                v2g_net_power = getattr(env_adqn, 'v2g_net_power_kw', 0.0)
+                total_load = real_base_load + ev_charge_power + v2g_net_power
 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -942,7 +1098,20 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
                 daily_prices.append(env_adqn._get_electricity_price())
                 daily_base_loads.append(real_base_load)
                 daily_battery_powers.append(env_adqn.battery_power_kw)
-                daily_ev_loads.append(ev_power)
+                daily_ev_loads.append(ev_charge_power)
+                reference_energy = getattr(env_adqn, 'reference_ev_energy', 0.0)
+                if reference_energy > 1e-6:
+                    daily_ev_completion_actual.append(
+                        getattr(env_adqn, 'actual_ev_energy_charged', 0.0) / reference_energy
+                    )
+                    daily_ev_completion_expected.append(
+                        env_adqn._expected_ev_completion(current_step_idx)
+                    )
+                else:
+                    daily_ev_completion_actual.append(0.0)
+                    daily_ev_completion_expected.append(0.0)
+                daily_v2g_discharge_powers.append(getattr(env_adqn, 'v2g_discharge_power_kw', 0.0))
+                daily_v2g_charge_powers.append(getattr(env_adqn, 'v2g_charge_power_kw', 0.0))
 
                 if step_count == 1:
                     action = -1
@@ -958,6 +1127,10 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
             all_test_results['prices'].extend(daily_prices)
             all_test_results['base_loads'].extend(daily_base_loads)
             all_ev_loads.extend(daily_ev_loads)
+            all_ev_completion_actual.extend(daily_ev_completion_actual)
+            all_ev_completion_expected.extend(daily_ev_completion_expected)
+            all_v2g_discharge_powers.extend(daily_v2g_discharge_powers)
+            all_v2g_charge_powers.extend(daily_v2g_charge_powers)
             all_battery_powers.extend(daily_battery_powers)
 
             if (day_idx + 1) % 10 == 0:
@@ -966,6 +1139,10 @@ class AblationTDuelingDDQNTrainer(TDuelingDDQNTrainer):
         print(f"\n[DONE] Completed {num_test_days} days of testing")
         print(f"   ???: {len(all_test_results['loads'])} (??: {num_test_days * 96})")
         np.save(os.path.join(self.output_dir, "ablation_ev_loads.npy"), all_ev_loads)
+        np.save(os.path.join(self.output_dir, "ablation_ev_completion_actual.npy"), all_ev_completion_actual)
+        np.save(os.path.join(self.output_dir, "ablation_ev_completion_expected.npy"), all_ev_completion_expected)
+        np.save(os.path.join(self.output_dir, "ablation_v2g_discharge_powers.npy"), all_v2g_discharge_powers)
+        np.save(os.path.join(self.output_dir, "ablation_v2g_charge_powers.npy"), all_v2g_charge_powers)
         np.save(os.path.join(self.output_dir, "ablation_battery_powers.npy"), all_battery_powers)
         print(f"   ???Ablation?EV????: {len(all_ev_loads)}????")
 

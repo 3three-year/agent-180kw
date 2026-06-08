@@ -135,13 +135,8 @@ class CountrysideEnv(gym.Env):
     global_test_dates = None
     test_data_index = 0  # 类变量，用于统一测试数据索引
     def _build_action_mapping(self):
-        action_mapping = [0, 1]
-        if self.enable_ac_load:
-            action_mapping.append(2)
-        action_mapping.append(3)
-        if self.enable_shiftable_load:
-            action_mapping.append(4)
-        return action_mapping
+        # 18个联合动作：储能(保持/放电/充电) × EV(不充/充电) × V2G(不动/放电/补能)。
+        return list(range(18))
 
     def _build_state_size(self):
         state_size = 7
@@ -163,6 +158,16 @@ class CountrysideEnv(gym.Env):
             raise ValueError(f"Invalid action index {action_idx}, expected 0..{len(self.action_mapping) - 1}")
         return self.action_mapping[action_idx]
 
+    def _decode_joint_action(self, action):
+        """Decode a Discrete(18) action into parallel resource sub-actions."""
+        if action == -1:
+            return 0, 0, 0
+        action_idx = int(action)
+        battery_action = action_idx // 6          # 0 hold, 1 discharge, 2 charge
+        ev_action = (action_idx % 6) // 3         # 0 idle, 1 charge
+        v2g_action = action_idx % 3               # 0 idle, 1 discharge, 2 charge
+        return battery_action, ev_action, v2g_action
+
     def _power_mode(self, power_kw, threshold=0.5):
         if power_kw > threshold:
             return 1
@@ -174,6 +179,60 @@ class CountrysideEnv(gym.Env):
         if power_kw >= 0.0:
             return (power_kw * delta_hours * self.efficiency) / self.battery_capacity_kwh
         return -(abs(power_kw) * delta_hours / self.efficiency) / self.battery_capacity_kwh
+
+    def _get_v2g_connection_ratio(self, time_step):
+        """Return the aggregate availability ratio for the independent V2G pool."""
+        if hasattr(self, 'ev_connection_ratio'):
+            idx = int(np.clip(time_step, 0, len(self.ev_connection_ratio) - 1))
+            return float(self.ev_connection_ratio[idx])
+        return 1.0
+
+    def _get_v2g_max_charge_power(self, conn_ratio):
+        soc_room_power = (
+            max(0.0, self.v2g_soc_max - self.v2g_soc)
+            * self.v2g_capacity_kwh
+            / max(self.v2g_charge_efficiency * 0.25, 1e-6)
+        )
+        participation_limit = (
+            self.v2g_max_charge_kw
+            * float(np.clip(conn_ratio, 0.0, 1.0))
+            * self.v2g_participation_ratio
+        )
+        return max(0.0, min(self.v2g_max_charge_kw, participation_limit, soc_room_power))
+
+    def _get_v2g_max_discharge_power(self, conn_ratio):
+        if self.v2g_soc <= self.v2g_discharge_threshold:
+            return 0.0
+        available_energy_kwh = (
+            (self.v2g_soc - self.v2g_discharge_threshold)
+            * self.v2g_capacity_kwh
+        )
+        soc_limit = available_energy_kwh * self.v2g_discharge_efficiency / 0.25
+        participation_limit = (
+            self.v2g_max_discharge_kw
+            * float(np.clip(conn_ratio, 0.0, 1.0))
+            * self.v2g_participation_ratio
+        )
+        return max(0.0, min(self.v2g_max_discharge_kw, participation_limit, soc_limit))
+
+    def _update_v2g_soc(self, charge_kw, discharge_kw, delta_hours=0.25):
+        charge_delta = (
+            max(0.0, charge_kw)
+            * delta_hours
+            * self.v2g_charge_efficiency
+            / self.v2g_capacity_kwh
+        )
+        discharge_delta = (
+            max(0.0, discharge_kw)
+            * delta_hours
+            / max(self.v2g_discharge_efficiency, 1e-6)
+            / self.v2g_capacity_kwh
+        )
+        self.v2g_soc = float(np.clip(
+            self.v2g_soc + charge_delta - discharge_delta,
+            self.v2g_soc_min,
+            self.v2g_soc_max,
+        ))
 
     def _build_state_vector(self, normalized_load, normalized_pv, pv_utilization_ratio, user_satisfaction, ev_remaining_ratio, day_of_week):
         state_values = [
@@ -191,7 +250,7 @@ class CountrysideEnv(gym.Env):
                 (self.ac_load.set_temp - self.ac_load.set_temp_min) /
                 (self.ac_load.set_temp_max - self.ac_load.set_temp_min + 1e-5),
             ])
-        state_values.append(self.ev_load.soc)
+        state_values.append(self.v2g_soc)
         if self.enable_shiftable_load:
             state_values.append(self.shiftable_power / self.max_shiftable_power)
         if self.enable_ac_load:
@@ -257,9 +316,9 @@ class CountrysideEnv(gym.Env):
         # 初始化参数
         self.battery_capacity = 1.0  # 归一化后容量为1（对应100%） 储能电池的容量，单位为 kWh
         # 新增电池物理参数配置
-        self.battery_capacity_kwh = 100.0  # 实际电池容量（kWh）
-        self.max_charge_power_kw = 50.0  # 最大充电功率（kW）
-        self.max_discharge_power_kw = 50.0  # 最大放电功率（kW）
+        self.battery_capacity_kwh = 215.0  # 实际电池容量（kWh）
+        self.max_charge_power_kw = 200.0  # 最大充电功率（kW）
+        self.max_discharge_power_kw = 200.0  # 最大放电功率（kW）
         self.battery_power_kw = 0.0  # 当前时步储能实际功率（正值充电，负值放电）
         self.initial_soc = 0.5  # 初始SOC（可配置）
         self.efficiency = 0.9 #电池的充放电效率
@@ -286,8 +345,78 @@ class CountrysideEnv(gym.Env):
                 self.max_discharge_power_kw * 0.25 / self.battery_capacity_kwh
         )
         # 初始化SOC（基于实际值）
-        self.ev_min_mode_duration_steps = 2
+        self.battery_discharge_utilization_base = 0.45
+        self.battery_discharge_utilization_load_gain = 0.30
+        self.battery_discharge_utilization_price_gain = 0.15
+        self.battery_grid_charge_utilization_base = 0.35
+        self.battery_grid_charge_utilization_price_gain = 0.35
+        self.battery_grid_charge_utilization_soc_gain = 0.20
+        self.battery_pv_charge_utilization_base = 0.60
+        self.battery_pv_charge_utilization_pv_gain = 0.25
+        self.battery_fallback_utilization_base = 0.40
+        self.battery_fallback_utilization_load_gain = 0.25
+        self.battery_fallback_utilization_price_gain = 0.10
+        self.ev_charge_utilization_base = 0.55
+        self.ev_charge_utilization_pv_gain = 0.20
+        self.ev_charge_utilization_progress_gain = 0.15
+        self.ev_slow_ratio = 0.60
+        self.ev_conn_floor = 0.35
+        self.ev_conn_shape_power = 0.80
+        self.ev_night_windows = [
+            (0, 28, 0.55),
+            (84, 96, 0.65),
+        ]
+        self.ev_segment_penalty_coef = 2.5
+        self.ev_segment_terminal_penalty_coef = 4.0
+        # V2G作为独立聚合资源建模，不再复用慢充EV的SOC和负功率。
+        self.v2g_capacity_kwh = 800.0
+        self.v2g_initial_soc = 0.60
+        self.v2g_soc = self.v2g_initial_soc
+        self.v2g_soc_min = 0.30
+        self.v2g_soc_max = 0.90
+        self.v2g_discharge_threshold = 0.40
+        self.v2g_target_soc = 0.65
+        self.v2g_max_charge_kw = 160.0
+        self.v2g_max_discharge_kw = 160.0
+        self.v2g_charge_efficiency = 0.90
+        self.v2g_discharge_efficiency = 0.90
+        self.v2g_participation_ratio = 0.80
+        self.ev_charge_hold_steps = 0
+        self.v2g_charge_power_kw = 0.0
+        self.v2g_discharge_power_kw = 0.0
+        self.v2g_net_power_kw = 0.0
+        self.prev_v2g_net_power_kw = 0.0
+        self.v2g_last_ramp_delta_kw = 0.0
+        self.v2g_new_peak_excess_kw = 0.0
+        self.v2g_ramp_limit_kw = 15.0
+        self.v2g_ramp_penalty_coef = 0.04
+        self.v2g_new_peak_penalty_coef = 0.18
+        self.v2g_soc_guard_penalty_coef = 10.0
+        self.v2g_peak_reward_coef = 0.22
+        self.v2g_missed_discharge_penalty_coef = 0.15
+        self.v2g_precharge_reward_coef = 0.08
+        self.ev_v2g_utilization_base = 0.45
+        self.ev_v2g_utilization_load_gain = 0.25
+        self.ev_v2g_utilization_soc_gain = 0.20
+        # 预留V2G补贴与退化成本接口；具体数值后续可按文献或政策再标定。
+        self.v2g_subsidy_price = 0.10
+        self.v2g_deg_cost_per_kwh = 0.03
+        self.ev_charge_efficiency = 0.90
+        self.ev_discharge_efficiency = 0.90
+        self.ev_battery_replacement_cost = 0.0
+        self.ev_battery_efc_life = 3000.0
+        self.ev_usable_energy_kwh = 0.0
+        self.ev_deg_cost_per_kwh = 0.0
+        self.ev_min_mode_duration_steps = 4
         self.ev_switch_penalty_coef = 0.6
+        self.ev_zero_cross_deadband_kw = 3.0
+        self.ev_min_charge_hold_steps = 4
+        self.ev_idle_decay_ratio = 0.75
+        self.ev_pv_hold_ratio = 0.50
+        self.ev_stop_power_threshold_kw = 0.5
+        self.ev_charge_hold_steps = 0
+        self.prev_ev_reward_power_kw = 0.0
+        self.ev_dispatch_ramp_minutes = 15.0
         self.ev_mode = 0
         self.ev_mode_steps = 0
         self.battery_soc = self.initial_soc  # 归一化值 # 储能电池的初始荷电状态（SOC），单位为 kWh
@@ -509,10 +638,15 @@ class CountrysideEnv(gym.Env):
             self.ac_load.target_power = 0.0
         # 电动汽车负荷：增强调节范围，支持更大功率调节
         self.ev_load = EVLoad(
-            max_power=20.0, min_power=-15.0, response_time=8, ramp_rate=1.5, soc=0.6, capacity=200.0
+            max_power=20.0, min_power=0.0, response_time=8, ramp_rate=1.5, soc=0.6, capacity=200.0
         )
         
         # 新增：加载22年真实EV数据
+        self.ev_usable_energy_kwh = self.ev_load.capacity * (1.0 - 0.40)
+        self.ev_deg_cost_per_kwh = (
+            self.ev_battery_replacement_cost /
+            max(self.ev_battery_efc_life * max(self.ev_usable_energy_kwh, 1e-6), 1e-6)
+        )
         self.real_ev_data = self._load_real_ev_data()
         self.use_real_ev_data = True
         
@@ -693,13 +827,11 @@ class CountrysideEnv(gym.Env):
             # 更新EV负荷参数
             self.ev_load.max_power = min(max_real_power * 1.2, 30.0)  # 留20%余量，最大30kW
 
-            # 关键修复：真实EV数据通常只有充电功率，不能用其最小值去覆盖V2G放电下限。
-            # 否则当 min_real_power >= 0 时，会把 min_power 锁成非负，导致EV永远无法放电。
-            discharge_power_cap = min(self.ev_load.max_power * 0.75, 20.0)
-            self.ev_load.min_power = -max(discharge_power_cap, 8.0)  # 至少保留8kW的V2G放电能力
+            # EVLoad只表示慢充正向充电；V2G放电由独立聚合资源建模。
+            self.ev_load.min_power = 0.0
             
             if self.verbose:
-                print(f"基于22年真实EV数据调整参数: max_power={self.ev_load.max_power:.2f}kW, min_power={self.ev_load.min_power:.2f}kW")
+                print(f"基于22年真实EV数据调整慢充EV参数: max_power={self.ev_load.max_power:.2f}kW, min_power={self.ev_load.min_power:.2f}kW")
                 print(f"22年EV数据统计: 最大值={max_real_power:.2f}kW, 最小值={min_real_power:.2f}kW")
 
     def _get_real_ev_load_for_day(self, day_index):
@@ -727,17 +859,86 @@ class CountrysideEnv(gym.Env):
         return self.real_ev_data['data'][real_data_idx]
 
     def _expected_ev_completion(self, time_step):
-        """给定时间步的期望充电完成比例（偏向白天充电）"""
-        if time_step < 24:  # 0:00-6:00 无需完成
+        """给定时间步的期望充电完成比例（前移到白天/光伏时段）。"""
+        time_step = int(np.clip(time_step, 0, 95))
+        completion_points = [
+            (24, 0.00),  # 06:00
+            (44, 0.25),  # 11:00
+            (64, 0.70),  # 16:00
+            (72, 0.78),  # 18:00
+            (84, 0.88),  # 21:00
+            (96, 1.00),  # 24:00
+        ]
+        if time_step < completion_points[0][0]:
             return 0.0
-        if time_step < 48:  # 6:00-12:00 完成 30%
-            return 0.3 * (time_step - 24) / 24.0
-        if time_step < 72:  # 12:00-18:00 完成到 75%
-            return 0.3 + 0.45 * (time_step - 48) / 24.0
-        if time_step < 84:  # 18:00-21:00 完成到 90%
-            return 0.75 + 0.15 * (time_step - 72) / 12.0
-        # 剩余时间完成剩余10%
-        return min(1.0, 0.9 + 0.1 * (time_step - 84) / 12.0)
+        prev_step, prev_value = completion_points[0]
+        for next_step, next_value in completion_points[1:]:
+            if time_step < next_step:
+                ratio = (time_step - prev_step) / max(next_step - prev_step, 1)
+                return float(np.clip(prev_value + ratio * (next_value - prev_value), 0.0, 1.0))
+            prev_step, prev_value = next_step, next_value
+        return 1.0
+
+    def _evening_ev_control_cap(self, time_step, completion_ratio, reference_energy, max_positive_power):
+        """Limit controllable EV charging during the 18:00-21:00 system peak.
+
+        This cap only applies to dispatchable slow charging. The measured
+        uncontrolled EV charging base is kept unchanged.
+        """
+        time_step = int(time_step)
+        if self.algo != "t_dueling_dqn" or not (72 <= time_step < 84):
+            return float(max(0.0, max_positive_power))
+        if reference_energy <= 1e-6 or max_positive_power <= 1e-6:
+            return 0.0
+
+        peak_progress = (time_step - 72) / 12.0
+        safety_floor = 0.48 + 0.12 * peak_progress
+        floor_gap = max(0.0, safety_floor - completion_ratio)
+        if floor_gap <= 1e-6:
+            return 0.0
+
+        floor_steps = max(1, 84 - time_step)
+        floor_power = floor_gap * reference_energy / (floor_steps * 0.25)
+        return float(np.clip(floor_power, 0.0, 0.30 * max_positive_power))
+
+    def _apply_evening_ev_control_cap(self, target_power, time_step, completion_ratio, reference_energy, max_positive_power):
+        """Apply the evening cap to controllable EV charging only."""
+        cap = self._evening_ev_control_cap(
+            time_step, completion_ratio, reference_energy, max_positive_power
+        )
+        return float(min(max(0.0, target_power), cap))
+
+    def _build_ev_connection_ratio(self, reference_profile):
+        """根据参考充电曲线构造聚合接入比例。"""
+        ref = np.maximum(np.asarray(reference_profile, dtype=np.float32), 0.0)
+        if ref.size == 0:
+            return np.ones(96, dtype=np.float32)
+        ref_peak = max(float(np.max(ref)), 1e-6)
+        ratio = self.ev_conn_floor + (1.0 - self.ev_conn_floor) * np.power(
+            np.clip(ref / ref_peak, 0.0, 1.0),
+            self.ev_conn_shape_power,
+        )
+        return np.clip(ratio.astype(np.float32), 0.0, 1.0)
+
+    def _get_uncontrolled_ev_power(self, time_step=None):
+        """返回当前时段未参与调度的EV功率部分，例如快充或不可调部分。"""
+        if time_step is None:
+            time_step = self.current_step % 96
+        idx = int(np.clip(time_step, 0, 95))
+
+        if hasattr(self, 'ev_uncontrolled_profile') and len(self.ev_uncontrolled_profile) > idx:
+            return float(self.ev_uncontrolled_profile[idx])
+        return 0.0
+
+    def _get_total_ev_power(self, time_step=None, controlled_power=None):
+        """返回总EV/V2G净功率 = 不可调EV + 慢充EV + V2G补能 - V2G放电。"""
+        if controlled_power is None:
+            controlled_power = self.ev_load.current_power
+        return (
+            self._get_uncontrolled_ev_power(time_step)
+            + float(max(0.0, controlled_power))
+            + float(getattr(self, 'v2g_net_power_kw', 0.0))
+        )
 
     # 在CountrysideEnv类中添加/修改以下方法
     # 修改 rural_env.py 中的 _ensure_consistent_test_data 方法
@@ -1005,7 +1206,7 @@ class CountrysideEnv(gym.Env):
             thermal_weight = self.thermal_comfort_weight
             discharge_weight = self.discharge_willingness_weight
 
-        satisfaction = thermal_weight * thermal_comfort + discharge_weight * self.ev_load.soc
+        satisfaction = thermal_weight * thermal_comfort + discharge_weight * self.v2g_soc
 
         return satisfaction
 
@@ -1108,7 +1309,8 @@ class CountrysideEnv(gym.Env):
         total_flexible_power = (
                 self.ac_load.current_power +
                 self.ev_load.current_power +
-                self.shiftable_power
+                self.shiftable_power +
+                getattr(self, 'v2g_net_power_kw', 0.0)
         )
 
         # 总负荷（含电池功率，避免分母为0）
@@ -1155,6 +1357,122 @@ class CountrysideEnv(gym.Env):
         return 23 <= self.current_hour or self.current_hour < 7
 
     # ==================== 新增：期望进度加权与SOC上限策略 ====================
+    def _get_v2g_target_soc(self, time_step, pv_surplus_high=False, net_load_ratio=0.0):
+        """Aggregate V2G target SOC for the intraday charge-discharge loop."""
+        hour = int(time_step) // 4
+        if 9 <= hour < 15 and pv_surplus_high:
+            return min(0.78, self.v2g_soc_max)
+        if hour < 7:
+            return min(0.68, self.v2g_soc_max)
+        if hour < 18:
+            return min(0.62, self.v2g_soc_max)
+        if hour < 22:
+            return max(0.42, self.v2g_discharge_threshold)
+        if net_load_ratio < 0.55:
+            return min(0.60, self.v2g_soc_max)
+        return min(0.55, self.v2g_soc_max)
+
+    def _get_v2g_reserve_soc(self, time_step):
+        """Minimum SOC to reserve before the next high-value discharge window."""
+        hour = int(time_step) // 4
+        if hour < 7:
+            return 0.55
+        if hour < 18:
+            return 0.60
+        if hour < 22:
+            return max(0.40, self.v2g_discharge_threshold)
+        return 0.50
+
+    def _get_v2g_load_reference(self, current_time_step):
+        """Return V2G discharge target and charge ceiling to avoid new peaks."""
+        try:
+            day_loads = np.asarray(self.charging_values[self.data_index], dtype=float).reshape(-1)[:96]
+            day_pvs = np.asarray(self.pv_data_values[self.pv_sample_index], dtype=float).reshape(-1)[:96]
+            n = min(day_loads.size, day_pvs.size, 96)
+            if n >= 48:
+                base_net = np.maximum(day_loads[:n] - day_pvs[:n], 0.0)
+                hour = int(current_time_step) // 4
+                if 18 <= hour < 22:
+                    discharge_target = float(np.percentile(base_net, 55))
+                elif hour < 7 or hour >= 22:
+                    discharge_target = float(np.percentile(base_net, 65))
+                else:
+                    discharge_target = float(np.percentile(base_net, 70))
+                if hour < 7 or hour >= 22:
+                    charge_ceiling = float(np.percentile(base_net, 70))
+                else:
+                    charge_ceiling = float(np.percentile(base_net, 75))
+                return max(0.0, discharge_target), max(0.0, charge_ceiling)
+        except Exception:
+            pass
+        return 0.0, float('inf')
+
+    def _apply_v2g_dispatch_constraints(
+        self,
+        v2g_charge_power,
+        v2g_discharge_power,
+        current_net_load,
+        pv_output,
+        base_load,
+        day_mean_net_load,
+        day_peak_net_load,
+        time_idx,
+    ):
+        """Limit independent V2G dispatch by load headroom, shaving need, SOC reserve and ramp."""
+        load_range = max(day_peak_net_load - day_mean_net_load, 1e-6)
+        load_ceiling = day_mean_net_load + 0.35 * load_range
+        load_target = day_mean_net_load + 0.15 * load_range
+
+        charge_headroom = max(0.0, load_ceiling - current_net_load)
+        pv_surplus_power = max(0.0, pv_output - base_load)
+        max_reasonable_charge = charge_headroom + 0.8 * pv_surplus_power
+        v2g_charge_power = min(max(0.0, v2g_charge_power), max_reasonable_charge)
+
+        discharge_need = max(0.0, current_net_load - load_target)
+        v2g_discharge_power = min(max(0.0, v2g_discharge_power), discharge_need)
+
+        reserve_soc = self._get_v2g_reserve_soc(time_idx)
+        available_discharge_energy = max(
+            0.0,
+            (self.v2g_soc - reserve_soc) *
+            self.v2g_capacity_kwh *
+            self.v2g_discharge_efficiency
+        )
+        v2g_discharge_power = min(v2g_discharge_power, available_discharge_energy / 0.25)
+
+        raw_v2g_net_power = v2g_charge_power - v2g_discharge_power
+        prev_v2g_net_power = getattr(self, 'prev_v2g_net_power_kw', 0.0)
+        ramp_limit = getattr(self, 'v2g_ramp_limit_kw', 15.0)
+        # Smooth charge and discharge separately so the request direction is
+        # preserved, while an opposite-direction previous step does not force
+        # the new request to be clipped to zero.
+        if raw_v2g_net_power > 0.0:
+            prev_charge_power = max(prev_v2g_net_power, 0.0)
+            smoothed_v2g_net_power = float(min(
+                raw_v2g_net_power,
+                prev_charge_power + ramp_limit
+            ))
+        elif raw_v2g_net_power < 0.0:
+            prev_discharge_power = max(-prev_v2g_net_power, 0.0)
+            smoothed_v2g_net_power = -float(min(
+                -raw_v2g_net_power,
+                prev_discharge_power + ramp_limit
+            ))
+        else:
+            smoothed_v2g_net_power = 0.0
+
+        if smoothed_v2g_net_power >= 0.0:
+            v2g_charge_power = smoothed_v2g_net_power
+            v2g_discharge_power = 0.0
+        else:
+            v2g_charge_power = 0.0
+            v2g_discharge_power = -smoothed_v2g_net_power
+
+        self.v2g_last_ramp_delta_kw = abs(smoothed_v2g_net_power - prev_v2g_net_power)
+        self.v2g_new_peak_excess_kw = max(0.0, current_net_load + smoothed_v2g_net_power - load_ceiling)
+        self.prev_v2g_net_power_kw = smoothed_v2g_net_power
+        return max(0.0, v2g_charge_power), max(0.0, v2g_discharge_power)
+
     def _get_progress_weight(self, hour):
         """根据时段返回进度权重：光伏窗口高权重，夜间低权重，不改动基线数据。"""
         if 9 <= hour < 15:
@@ -1189,6 +1507,9 @@ class CountrysideEnv(gym.Env):
         # 记录当前时步储能实际功率（正值充电，负值放电）
         self.battery_power_kw = 0.0
         battery_power_kw = 0.0
+        self.v2g_charge_power_kw = 0.0
+        self.v2g_discharge_power_kw = 0.0
+        self.v2g_net_power_kw = 0.0
         # ================== 跨日处理（移到step方法开始） ==================
         # 修改时间更新逻辑
         if self.current_step % 96 == 0 and self.current_step > 0:
@@ -1232,6 +1553,9 @@ class CountrysideEnv(gym.Env):
                 self.ev_load.current_power = 0.0  # 重置EV功率为0
                 self.ev_load.target_power = 0.0   # 重置EV目标功率为0
                 self.ev_load.adjust_progress = 0.0  # 重置EV调节进度
+                self.v2g_charge_power_kw = 0.0
+                self.v2g_discharge_power_kw = 0.0
+                self.v2g_net_power_kw = 0.0
                 
                 self.shiftable_power = 0.0  # 重置可平移负荷为0
                 self.shift_delay = 0        # 重置延迟时间为0
@@ -1249,6 +1573,7 @@ class CountrysideEnv(gym.Env):
         # 初始化 done 变量
         if action != -1:
             action = self._map_action(action)
+        battery_action, ev_action, v2g_action = self._decode_joint_action(action)
         done = False
         # 初始化 valley_bonus 和 peak_penalty
         peak_penalty = 0
@@ -1281,6 +1606,7 @@ class CountrysideEnv(gym.Env):
 
         # EV能量履约跟踪（基于实际输出功率）
         if hasattr(self, 'actual_ev_energy_charged') and self.reference_ev_energy > 0:
+            time_idx = self.current_step % 96
             delivered_energy = max(self.ev_load.current_power, 0.0) * 0.25
             if delivered_energy > 0:
                 self.actual_ev_energy_charged = min(
@@ -1291,6 +1617,13 @@ class CountrysideEnv(gym.Env):
                     0.0,
                     self.reference_ev_energy - self.actual_ev_energy_charged
                 )
+                if hasattr(self, 'ev_segment_actual_energy'):
+                    for idx, (start, end, _) in enumerate(self.ev_night_windows):
+                        if start <= time_idx < end:
+                            seg_name = f"segment_{idx}"
+                            self.ev_segment_actual_energy[seg_name] = (
+                                self.ev_segment_actual_energy.get(seg_name, 0.0) + delivered_energy
+                            )
         # === 处理延迟负荷的恢复 柔性负荷更新与延迟恢复===
         if self.enable_shiftable_load and self.shift_delay > 0:
             self.shift_delay -= 1
@@ -1389,6 +1722,8 @@ class CountrysideEnv(gym.Env):
         ))
         day_load_profile = np.array(self.charging_values[self.data_index], dtype=float)
         day_pv_profile = np.array(self.pv_data_values[self.pv_sample_index], dtype=float)
+        day_pv_peak = max(float(np.max(day_pv_profile)), 1e-6)
+        pv_ratio = float(np.clip(pv_output / day_pv_peak, 0.0, 1.5))
         day_net_profile = np.maximum(day_load_profile - day_pv_profile, 0.0)
         day_mean_net_load = max(float(np.mean(day_net_profile)), 1e-6)
         day_peak_net_load = max(float(np.max(day_net_profile)), day_mean_net_load + 1e-6)
@@ -1398,6 +1733,10 @@ class CountrysideEnv(gym.Env):
             1.0
         ))
         battery_discharge_reward = 0.0
+        ev_v2g_net_reward = 0.0
+        v2g_peak_reward = 0.0
+        v2g_precharge_reward = 0.0
+        v2g_soc_guard_penalty = 0.0
         ac_set_temp_delta = 0.0
         ac_peak_support_reward = 0.0
         ac_comfort_penalty = 0.0
@@ -1444,7 +1783,7 @@ class CountrysideEnv(gym.Env):
         # 在step方法中修改放电动作处理
         # 重新设计动作处理逻辑：增加更多削峰动作选项
         if action != -1:  # 仅当动作有效时，执行柔性负荷调整
-            if action == 0:  # 放电动作
+            if battery_action == 1:  # 储能放电
                 # 修复：正确的放电条件逻辑
                 can_discharge = False
                 if net_load > 1.0 and self.battery_soc > 0.25:
@@ -1461,7 +1800,14 @@ class CountrysideEnv(gym.Env):
                         net_load * 0.9  # 提高放电占比到90%
                     )
 
-                    discharge_power = max(0.5, max_discharge_power)  # 降低最小放电功率到0.5kW
+                    discharge_utilization = np.clip(
+                        self.battery_discharge_utilization_base +
+                        self.battery_discharge_utilization_load_gain * battery_net_load_ratio +
+                        self.battery_discharge_utilization_price_gain * price_ratio,
+                        0.45,
+                        0.90
+                    )
+                    discharge_power = max(0.5, discharge_utilization * max_discharge_power)
 
                     # 修复：考虑放电效率的SOC更新
                     energy_to_grid = discharge_power * 0.25  # 送到电网的能量（kWh）
@@ -1488,7 +1834,7 @@ class CountrysideEnv(gym.Env):
 
             # 修改充电动作处理
             # 在step方法中修改充电动作处理
-            elif action == 1:  # 充电动作
+            elif battery_action == 2:  # 储能充电
 
                 # 修复：恢复充电功率对称性，提高SOC上限
                 max_charge_power = min(
@@ -1502,7 +1848,14 @@ class CountrysideEnv(gym.Env):
                 # 1. 优先使用弃光充电
                 if final_curtailment > 0.5 and max_charge_power > 0.5:
                     pv_charge_limit = final_curtailment * 0.8  # 提高到80%，更充分消纳弃光
-                    charge_power = min(max_charge_power, pv_charge_limit)
+                    pv_charge_power_limit = min(max_charge_power, pv_charge_limit)
+                    pv_charge_utilization = np.clip(
+                        self.battery_pv_charge_utilization_base +
+                        self.battery_pv_charge_utilization_pv_gain * pv_ratio,
+                        0.60,
+                        0.95
+                    )
+                    charge_power = pv_charge_utilization * pv_charge_power_limit
                     
                     # 修复：考虑充电效率的SOC更新
                     energy_from_pv = charge_power * 0.25  # 从光伏获得的能量（kWh）
@@ -1530,7 +1883,14 @@ class CountrysideEnv(gym.Env):
                     )
 
                     if economic_charge_power > 0.5:
-                        charge_power = economic_charge_power
+                        grid_charge_utilization = np.clip(
+                            self.battery_grid_charge_utilization_base +
+                            self.battery_grid_charge_utilization_price_gain * (1.0 - price_ratio) +
+                            self.battery_grid_charge_utilization_soc_gain * ((0.85 - self.battery_soc) / 0.85),
+                            0.30,
+                            0.80
+                        )
+                        charge_power = grid_charge_utilization * economic_charge_power
                         
                         # 修复：考虑充电效率的SOC更新
                         energy_from_grid = charge_power * 0.25  # 从电网获得的能量（kWh）
@@ -1553,7 +1913,7 @@ class CountrysideEnv(gym.Env):
         # 储能保底放电：对所有RL算法生效，不再错误地绑定在 action == 2 分支下
         if (
             self.algo != "baseline" and
-            action != 0 and
+            battery_action != 1 and
             self.battery_soc > 0.40 and
             battery_net_load_ratio > 0.35 and
             price_ratio > 0.45 and
@@ -1574,6 +1934,14 @@ class CountrysideEnv(gym.Env):
                         discharge_limit,
                         0.50 * self.max_discharge_power_kw * battery_net_load_ratio
                     )
+                fallback_utilization = np.clip(
+                    self.battery_fallback_utilization_base +
+                    self.battery_fallback_utilization_load_gain * battery_net_load_ratio +
+                    self.battery_fallback_utilization_price_gain * price_ratio,
+                    0.35,
+                    0.70
+                )
+                fallback_discharge *= fallback_utilization
                 if fallback_discharge > 0.5:
                     energy_to_grid = fallback_discharge * 0.25
                     energy_from_battery = energy_to_grid / self.efficiency
@@ -1629,7 +1997,8 @@ class CountrysideEnv(gym.Env):
             if hasattr(self, 'prev_ac_power'):
                 self.prev_ac_power = 0.0
         else:
-            if action == 2:
+            # 当前五动作版本中 action==2 已用于EV正向充电，空调不再占用动作编号。
+            if False and action == 2:
                 ac_set_temp_delta = self.ac_load.adjust_set_temp()
             else:
                 self.ac_load.recover_set_temp()
@@ -1645,7 +2014,7 @@ class CountrysideEnv(gym.Env):
             self.prev_ac_power = ac_target_power
             self.ac_load.set_target(ac_target_power)
 
-        if action == 2 and self.enable_ac_load:
+        if False and action == 2 and self.enable_ac_load:
             ac_peak_support_reward = 0.8 * (0.7 * battery_net_load_ratio + 0.3 * price_ratio)
 
         if False and action == 2:  # 调整空调设定温度 - 强化削峰填谷逻辑
@@ -1758,12 +2127,14 @@ class CountrysideEnv(gym.Env):
             
             self.ac_load.set_target(target_power)
 
-        if action == 3:  # ?????????
+        if ev_action == 1 or v2g_action in (1, 2):
             pv_output = self._get_pv_output()
             current_load = self.load_demand
             current_time_step = self.current_step % 96
             current_net_load = current_load - pv_output
             target_power = 0.0
+            ev_v2g_net_reward = 0.0
+            v2g_peak_reward = 0.0
 
             day_pv_profile = self.pv_data_values[self.pv_sample_index].astype(np.float32)
             day_load_profile = self.charging_values[self.data_index].astype(np.float32)
@@ -1775,10 +2146,7 @@ class CountrysideEnv(gym.Env):
 
             pv_high_ratio = 0.50
             pv_mid_ratio = 0.15
-            # Relax V2G gating so EVs participate in peak shaving more often.
             eta_L = 0.05
-            ev_discharge_soc_threshold = 0.40
-            k_discharge = 0.75
 
             ev_available = True
             if hasattr(self, 'ev_connection_mask'):
@@ -1786,12 +2154,18 @@ class CountrysideEnv(gym.Env):
 
             remaining_energy = getattr(self, 'remaining_ev_energy', 0.0)
             reference_energy = getattr(self, 'reference_ev_energy', 0.0)
+            conn_ratio = 1.0
+            if hasattr(self, 'ev_connection_ratio'):
+                conn_ratio = float(self.ev_connection_ratio[min(current_time_step, len(self.ev_connection_ratio) - 1)])
             if reference_energy > 0:
-                max_positive_power = min(self.ev_load.max_power, max(0.0, remaining_energy) / 0.25)
+                max_positive_power = min(
+                    self.ev_load.max_power * conn_ratio,
+                    max(0.0, remaining_energy) / 0.25
+                )
             else:
                 max_positive_power = self.ev_load.max_power
 
-            if self.algo in ["dueling_dqn", "ppo"]:
+            if self.algo == "ppo":
                 max_positive_power = min(max_positive_power, self.ev_load.max_power * 0.85)
 
             completion_ratio = 0.0
@@ -1805,62 +2179,262 @@ class CountrysideEnv(gym.Env):
             if remaining_energy > 1e-6:
                 required_power = min(max_positive_power, remaining_energy / (remaining_steps * 0.25))
 
-            if reference_energy <= 1e-6 or not ev_available or remaining_energy <= 1e-6:
+            progress_gap = expected_completion - completion_ratio
+
+            if ev_action != 1:
+                target_power = 0.0
+            elif reference_energy <= 1e-6 or not ev_available or remaining_energy <= 1e-6:
                 target_power = 0.0
             else:
                 algo_pv_bias = 1.0
+                midday_catchup_gain = 1.0
                 if self.algo == "dueling_dqn":
-                    algo_pv_bias = 0.9
+                    algo_pv_bias = 1.05
+                    midday_catchup_gain = 1.15
+                elif self.algo == "t_dueling_dqn":
+                    algo_pv_bias = 1.15
+                    midday_catchup_gain = 1.35
                 elif self.algo == "ppo":
                     algo_pv_bias = 0.75
 
-                slack = expected_completion - completion_ratio
                 pv_support = np.clip((pv_ratio - pv_mid_ratio) / max(pv_high_ratio - pv_mid_ratio, 1e-6), 0.0, 1.0)
-                prog_support = np.clip(slack / 0.20, 0.0, 1.0)
+                prog_support = np.clip(progress_gap / 0.20, 0.0, 1.0)
 
                 P_task = min(max_positive_power, required_power)
                 Delta_P_pv = 0.60 * algo_pv_bias * max_positive_power * pv_support
-                Delta_P_prog = 0.50 * max_positive_power * prog_support
-                peak_discharge_mode = False
-                target_power_charge = P_task + Delta_P_pv + Delta_P_prog
+                Delta_P_prog = 0.50 * midday_catchup_gain * max_positive_power * prog_support
+                charge_utilization = np.clip(
+                    self.ev_charge_utilization_base +
+                    self.ev_charge_utilization_pv_gain * pv_support +
+                    self.ev_charge_utilization_progress_gain * prog_support,
+                    0.55,
+                    0.90
+                )
+                if self.algo == "t_dueling_dqn" and 40 <= current_time_step <= 62 and pv_support > 0.4:
+                    charge_utilization = min(0.98, charge_utilization + 0.08)
+                target_power_charge = min(
+                    max_positive_power,
+                    P_task + charge_utilization * (Delta_P_pv + Delta_P_prog)
+                )
+                target_power = max(0.0, min(target_power_charge, max_positive_power))
 
-                # 关键修复：高峰时段允许EV从“充电模式”切换到“真实V2G放电模式”，
-                # 而不是仅仅在正向充电目标上叠加一个较小的负修正项。
-                if current_net_load > (1.0 + eta_L) * day_mean_net_load and self.ev_load.soc > ev_discharge_soc_threshold:
-                    discharge_limit = min(
-                        abs(self.ev_load.min_power),
-                        (self.ev_load.soc - ev_discharge_soc_threshold) * self.ev_load.capacity / 0.25
-                    )
-                    net_load_ratio = np.clip(
-                        (current_net_load - day_mean_net_load) / max(day_peak_net_load - day_mean_net_load, 1e-6),
-                        0.0,
-                        1.0
+                if self.algo == "t_dueling_dqn" and 72 <= current_time_step < 84 and pv_ratio < 0.10:
+                    target_power = self._apply_evening_ev_control_cap(
+                        target_power,
+                        current_time_step,
+                        completion_ratio,
+                        reference_energy,
+                        max_positive_power,
                     )
 
-                    # 如果当前充电任务并不紧迫，则优先切到V2G放电模式削峰。
-                    # slack > 0 表示当前进度不落后，可让出部分能量窗口。
-                    if discharge_limit > 0.5 and slack > -0.15:
-                        discharge_strength = max(0.35, k_discharge + 0.25 * net_load_ratio)
-                        target_power_discharge = -min(
-                            discharge_limit,
-                            discharge_strength * abs(self.ev_load.min_power)
-                        )
-                        peak_discharge_mode = True
-                        target_power = target_power_discharge
+            if (
+                self.algo == "dueling_dqn" and
+                ev_action != 1 and
+                reference_energy > 1e-6 and
+                ev_available and
+                remaining_energy > 1e-6 and
+                40 <= current_time_step <= 62 and
+                pv_ratio >= pv_high_ratio and
+                progress_gap > 0.08
+            ):
+                pv_support = np.clip((pv_ratio - pv_mid_ratio) / max(pv_high_ratio - pv_mid_ratio, 1e-6), 0.0, 1.0)
+                catchup_power = min(
+                    max_positive_power,
+                    required_power + 0.65 * max_positive_power * pv_support
+                )
+                target_power = max(target_power, catchup_power)
+
+            conn_ratio_v2g = self._get_v2g_connection_ratio(current_time_step) if ev_available else 0.0
+            net_load_ratio = np.clip(
+                (current_net_load - day_mean_net_load) / max(day_peak_net_load - day_mean_net_load, 1e-6),
+                0.0,
+                1.0
+            )
+            v2g_charge_power = 0.0
+            v2g_discharge_power = 0.0
+            pv_surplus_power = max(0.0, pv_output - current_load)
+            pv_surplus_high = pv_surplus_power > 1.0
+            v2g_reserve_soc = self._get_v2g_reserve_soc(current_time_step)
+            # Peak periods can tolerate a larger EV progress gap, but SOC guard
+            # penalties still protect later user demand.
+            v2g_allowed_progress_gap = 0.25 if 72 <= current_time_step < 88 else 0.15
+            is_evening_peak = 72 <= current_time_step < 88
+            is_night_or_early = current_time_step < 28 or current_time_step >= 92
+            net_load_high = net_load_ratio >= 0.55
+            net_load_very_high = net_load_ratio >= 0.75
+            price_high = price_ratio >= 0.55
+            allow_v2g_discharge = (
+                (is_evening_peak and (net_load_high or price_high)) or
+                (is_night_or_early and net_load_very_high and self.v2g_soc > 0.62) or
+                (price_high and net_load_high)
+            )
+
+            can_v2g_discharge = (
+                v2g_action == 1 and
+                ev_available and
+                allow_v2g_discharge and
+                self.v2g_soc > max(self.v2g_discharge_threshold, v2g_reserve_soc)
+            )
+            if can_v2g_discharge:
+                max_v2g_discharge = self._get_v2g_max_discharge_power(conn_ratio_v2g)
+                v2g_soc_margin = np.clip(
+                    (self.v2g_soc - self.v2g_discharge_threshold) /
+                    max(self.v2g_soc_max - self.v2g_discharge_threshold, 1e-6),
+                    0.0,
+                    1.0
+                )
+                v2g_utilization = np.clip(
+                    self.ev_v2g_utilization_base +
+                    self.ev_v2g_utilization_load_gain * net_load_ratio +
+                    self.ev_v2g_utilization_soc_gain * v2g_soc_margin,
+                    0.40,
+                    0.85
+                )
+                v2g_discharge_power = v2g_utilization * max_v2g_discharge
+                if v2g_discharge_power > 0.5:
+                    v2g_energy_to_grid = v2g_discharge_power * 0.25
+                    v2g_energy_from_battery = (
+                        v2g_energy_to_grid / max(self.v2g_discharge_efficiency, 1e-6)
+                    )
+                    v2g_grid_support_reward = (
+                        self.v2g_peak_reward_coef * v2g_discharge_power * net_load_ratio
+                    )
+                    v2g_price_reward = 0.20 * v2g_discharge_power * price_ratio
+                    v2g_reserve_penalty = -2.0 * max(0.0, v2g_reserve_soc - self.v2g_soc)
+                    v2g_peak_reward = (
+                        v2g_grid_support_reward +
+                        v2g_price_reward +
+                        v2g_reserve_penalty
+                    )
+                    ev_v2g_net_reward = (
+                        self.v2g_subsidy_price * v2g_energy_to_grid -
+                        self.v2g_deg_cost_per_kwh * v2g_energy_from_battery
+                    )
+                else:
+                    v2g_discharge_power = 0.0
+
+            if v2g_action == 2 and v2g_discharge_power <= 1e-6:
+                max_v2g_charge = self._get_v2g_max_charge_power(conn_ratio_v2g)
+                dynamic_v2g_target_soc = self._get_v2g_target_soc(
+                    current_time_step,
+                    pv_surplus_high=pv_surplus_high,
+                    net_load_ratio=net_load_ratio,
+                )
+                soc_gap_value = max(0.0, dynamic_v2g_target_soc - self.v2g_soc)
+                soc_gap = np.clip(
+                    soc_gap_value / max(dynamic_v2g_target_soc - self.v2g_soc_min, 1e-6),
+                    0.0,
+                    1.0
+                )
+                pv_charge_support = np.clip(pv_ratio, 0.0, 1.0)
+                price_charge_support = 1.0 - price_ratio
+                valley_price = current_price <= self.valley_price * 1.2
+                net_load_not_high = net_load_ratio < 0.55
+                urgent_soc_recovery = self.v2g_soc < 0.50 and current_time_step >= 88
+                can_v2g_charge = (
+                    ev_available and
+                    max_v2g_charge > 0.5 and
+                    soc_gap_value > 1e-4 and
+                    (
+                        pv_surplus_high or
+                        (valley_price and net_load_not_high) or
+                        urgent_soc_recovery
+                    )
+                )
+                if can_v2g_charge:
+                    if pv_surplus_high:
+                        charge_priority = 1.0
+                    elif valley_price and net_load_not_high:
+                        charge_priority = 0.70
                     else:
-                        target_power = target_power_charge
-                else:
-                    target_power = target_power_charge
-
-                if peak_discharge_mode:
-                    target_power = max(target_power, self.ev_load.min_power)
-                elif target_power >= 0:
-                    target_power = min(target_power, max_positive_power)
-                else:
-                    target_power = max(target_power, self.ev_load.min_power)
+                        charge_priority = 0.50
+                    v2g_charge_power_need = (
+                        soc_gap_value * self.v2g_capacity_kwh /
+                        max(self.v2g_charge_efficiency * 0.25, 1e-6)
+                    )
+                    v2g_charge_utilization = np.clip(
+                        0.35 +
+                        0.30 * pv_charge_support +
+                        0.20 * price_charge_support +
+                        0.20 * soc_gap,
+                        0.25,
+                        0.80
+                    )
+                    v2g_charge_power = min(
+                        max_v2g_charge,
+                        v2g_charge_power_need,
+                        v2g_charge_utilization * max_v2g_charge
+                    ) * charge_priority
+                    future_peak_need = 1.0 if current_time_step < 72 else 0.3
+                    v2g_precharge_reward = (
+                        self.v2g_precharge_reward_coef *
+                        v2g_charge_power *
+                        (0.6 * pv_charge_support + 0.4 * price_charge_support) *
+                        future_peak_need
+                    )
 
             if self.algo != "baseline":
-                if self.algo == "t_dueling_dqn":
+                if ev_action != 1:
+                    prev_ev_power = max(
+                        0.0,
+                        getattr(self, 'prev_ev_power', self.ev_load.current_power)
+                    )
+                    can_hold_ev = (
+                        ev_available and
+                        reference_energy > 1e-6 and
+                        remaining_energy > 1e-6 and
+                        max_positive_power > 1e-6 and
+                        prev_ev_power > self.ev_stop_power_threshold_kw
+                    )
+                    in_evening_peak = 72 <= current_time_step < 84
+                    if self.algo == "t_dueling_dqn" and in_evening_peak:
+                        ev_min_hold_steps = 1
+                        ev_idle_decay_ratio = 0.45
+                        ev_pv_hold_ratio = 0.0
+                    else:
+                        ev_min_hold_steps = (
+                            8 if self.algo == "t_dueling_dqn"
+                            else self.ev_min_charge_hold_steps
+                        )
+                        ev_idle_decay_ratio = (
+                            0.88 if self.algo == "t_dueling_dqn"
+                            else self.ev_idle_decay_ratio
+                        )
+                        ev_pv_hold_ratio = (
+                            0.70 if self.algo == "t_dueling_dqn"
+                            else self.ev_pv_hold_ratio
+                        )
+                    in_min_hold = (
+                        getattr(self, 'ev_charge_hold_steps', 0) <
+                        ev_min_hold_steps
+                    )
+                    high_pv_hold = pv_ratio >= pv_high_ratio
+
+                    if can_hold_ev and (in_min_hold or high_pv_hold):
+                        hold_floor = (
+                            ev_pv_hold_ratio * prev_ev_power
+                            if high_pv_hold else 0.0
+                        )
+                        decayed_power = ev_idle_decay_ratio * prev_ev_power
+                        target_power = max(hold_floor, decayed_power)
+                        target_power = min(target_power, max_positive_power)
+                    else:
+                        target_power = 0.0
+
+                    if self.algo == "t_dueling_dqn" and in_evening_peak:
+                        target_power = self._apply_evening_ev_control_cap(
+                            target_power,
+                            current_time_step,
+                            completion_ratio,
+                            reference_energy,
+                            max_positive_power,
+                        )
+
+                    if target_power <= self.ev_stop_power_threshold_kw:
+                        target_power = 0.0
+
+                    self.prev_ev_power = target_power
+                elif self.algo == "t_dueling_dqn":
                     if hasattr(self, 'prev_ev_power'):
                         alpha = 0.2
                         target_power = alpha * target_power + (1 - alpha) * self.prev_ev_power
@@ -1874,10 +2448,15 @@ class CountrysideEnv(gym.Env):
                     elif max_positive_power <= 1e-6:
                         target_power = 0.0
                     else:
-                        if target_power >= 0:
-                            target_power = min(target_power, max_positive_power)
-                        else:
-                            target_power = max(target_power, self.ev_load.min_power)
+                        target_power = max(0.0, min(target_power, max_positive_power))
+                        if 72 <= current_time_step < 84:
+                            target_power = self._apply_evening_ev_control_cap(
+                                target_power,
+                                current_time_step,
+                                completion_ratio,
+                                reference_energy,
+                                max_positive_power,
+                            )
 
                     self.prev_ev_power = target_power
                 else:
@@ -1886,10 +2465,7 @@ class CountrysideEnv(gym.Env):
                     elif max_positive_power <= 1e-6:
                         target_power = 0.0
                     else:
-                        if target_power >= 0:
-                            target_power = min(target_power, max_positive_power)
-                        else:
-                            target_power = max(target_power, self.ev_load.min_power)
+                        target_power = max(0.0, min(target_power, max_positive_power))
 
                     if hasattr(self, 'prev_ev_power'):
                         alpha = 0.25
@@ -1901,23 +2477,25 @@ class CountrysideEnv(gym.Env):
                         if abs(power_diff) > max_change:
                             target_power = self.prev_ev_power + np.sign(power_diff) * max_change
 
-                    if target_power > 0:
-                        target_power = min(target_power, max_positive_power)
-                    elif target_power < 0:
-                        target_power = max(target_power, self.ev_load.min_power)
+                    target_power = max(0.0, min(target_power, max_positive_power))
 
                     self.prev_ev_power = target_power
             else:
                 # baseline算法不调控EV，保持参考值（如果有）或0
                 if real_ev_load is not None:
                     current_time_step = self.current_step % 96
-                    target_power = real_ev_load[current_time_step]
+                    target_power = max(0.0, real_ev_load[current_time_step])
                 else:
                     target_power = 0.0
+                v2g_charge_power = 0.0
+                v2g_discharge_power = 0.0
 
             prev_ev_mode = getattr(self, 'ev_mode', 0)
             prev_ev_mode_steps = getattr(self, 'ev_mode_steps', 0)
             desired_ev_mode = self._power_mode(target_power)
+            if prev_ev_mode == 0 and abs(target_power) < self.ev_zero_cross_deadband_kw:
+                target_power = 0.0
+                desired_ev_mode = 0
             if (
                 prev_ev_mode != 0 and
                 desired_ev_mode != 0 and
@@ -1937,9 +2515,29 @@ class CountrysideEnv(gym.Env):
                 self.ev_mode = final_ev_mode
                 self.ev_mode_steps = 1 if final_ev_mode != 0 else 0
 
-            self.ev_load.set_target(target_power)
+            if target_power > self.ev_stop_power_threshold_kw:
+                self.ev_charge_hold_steps = getattr(self, 'ev_charge_hold_steps', 0) + 1
+            else:
+                self.ev_charge_hold_steps = 0
 
-        elif action == 4:  # 调整可平移负荷 - 强化削峰填谷逻辑
+            self.ev_load.set_target(target_power)
+            if self.algo != "baseline":
+                v2g_charge_power, v2g_discharge_power = self._apply_v2g_dispatch_constraints(
+                    v2g_charge_power=v2g_charge_power,
+                    v2g_discharge_power=v2g_discharge_power,
+                    current_net_load=current_net_load,
+                    pv_output=pv_output,
+                    base_load=current_load,
+                    day_mean_net_load=day_mean_net_load,
+                    day_peak_net_load=day_peak_net_load,
+                    time_idx=current_time_step,
+                )
+            self.v2g_charge_power_kw = float(max(0.0, v2g_charge_power))
+            self.v2g_discharge_power_kw = float(max(0.0, v2g_discharge_power))
+            self.v2g_net_power_kw = self.v2g_charge_power_kw - self.v2g_discharge_power_kw
+            self._update_v2g_soc(self.v2g_charge_power_kw, self.v2g_discharge_power_kw)
+
+        elif False and action == 4:  # 可平移负荷不再占用联合动作空间
             pv_output = self._get_pv_output()
             current_load = self.load_demand
             
@@ -2046,14 +2644,14 @@ class CountrysideEnv(gym.Env):
             else:
                 self.shift_delay = 4  # 延迟时间（步数）- 减少延迟，提高响应速度
 
-        if action == 4 and not self.enable_shiftable_load:
+        if action != -1:
             self.shiftable_power = 0.0
             self.shift_delay = 0
             if hasattr(self, 'prev_shift_power'):
                 self.prev_shift_power = 0.0
 
         # ==================== Fallback: DDQN/PPO???EV???? ====================
-        if self.enable_ev_fallback and action != 3 and self.algo in ["dueling_dqn", "ppo"]:
+        if False and self.enable_ev_fallback and action != 3 and self.algo in ["dueling_dqn", "ppo"]:
             reference_energy = getattr(self, 'reference_ev_energy', 0.0)
             remaining_energy = getattr(self, 'remaining_ev_energy', 0.0)
             pv_output = self._get_pv_output()
@@ -2095,6 +2693,14 @@ class CountrysideEnv(gym.Env):
                             auto_target_power = max(required_power, self.ev_load.max_power * 0.25)
 
                     auto_target_power = np.clip(auto_target_power, 0.0, max_positive_power)
+                    if self.algo == "t_dueling_dqn" and 72 <= current_time_step < 84:
+                        auto_target_power = self._apply_evening_ev_control_cap(
+                            auto_target_power,
+                            current_time_step,
+                            completion_ratio,
+                            reference_energy,
+                            max_positive_power,
+                        )
 
                     if hasattr(self, 'prev_ev_power'):
                         alpha = 0.5
@@ -2116,6 +2722,17 @@ class CountrysideEnv(gym.Env):
             self.shiftable_power = 0.0
         else:
             self._update_flexible_loads(delta_time=0)  # delta_time=0表示立即更新到目标功率
+
+        final_flexible_power = (
+            self.ac_load.current_power +
+            self.ev_load.current_power +
+            self.shiftable_power +
+            self.v2g_net_power_kw
+        )
+        flexible_power_delta = final_flexible_power - total_flexible_power
+        if abs(flexible_power_delta) > 1e-6:
+            total_load = max(0.0, total_load + flexible_power_delta)
+            net_load += flexible_power_delta
 
         # ==================== 修复：在所有储能动作完成后，重新计算最终购电成本 ====================
         # 根据公式：P_grid^buy = max(P_load - P_pv - P_bat^dis + P_bat^ch,grid, 0)
@@ -2379,6 +2996,30 @@ class CountrysideEnv(gym.Env):
             else:
                 ev_progress_reward = min(1.0, -progress_gap * 1.5)
 
+        ev_segment_shape_reward = 0.0
+        time_idx = self.current_step % 96
+        if hasattr(self, 'ev_segment_reference_energy') and hasattr(self, 'ev_segment_actual_energy'):
+            for idx, (start, end, retention_ratio) in enumerate(self.ev_night_windows):
+                seg_name = f"segment_{idx}"
+                ref_energy = float(self.ev_segment_reference_energy.get(seg_name, 0.0))
+                act_energy = float(self.ev_segment_actual_energy.get(seg_name, 0.0))
+                if ref_energy <= 1e-6:
+                    continue
+
+                if start <= time_idx < end:
+                    progress = (time_idx - start + 1) / max(end - start, 1)
+                    expected_min_energy = retention_ratio * progress * ref_energy
+                    shortfall = max(0.0, expected_min_energy - act_energy)
+                    ev_segment_shape_reward -= (
+                        self.ev_segment_penalty_coef * shortfall / max(ref_energy, 1e-6)
+                    )
+
+                if time_idx == end - 1:
+                    final_shortfall = max(0.0, retention_ratio * ref_energy - act_energy)
+                    ev_segment_shape_reward -= (
+                        self.ev_segment_terminal_penalty_coef * final_shortfall / max(ref_energy, 1e-6)
+                    )
+
         reward_day_pv_peak = max(float(np.max(self.pv_data_values[self.pv_sample_index])), 1e-6)
         reward_pv_ratio = float(np.clip(pv_output / reward_day_pv_peak, 0.0, 1.5))
         pv_high_ratio = 0.50
@@ -2386,8 +3027,44 @@ class CountrysideEnv(gym.Env):
         pv_evening_low_ratio = 0.10
 
         ev_midday_bonus = 0.0
-        if reward_pv_ratio >= pv_high_ratio and self.ev_load.current_power > 0:
-            ev_midday_bonus = 0.5 * self.ev_load.current_power
+        if 40 <= time_idx <= 62 and reward_pv_ratio >= pv_high_ratio:
+            if self.ev_load.current_power > 0:
+                if self.algo == "t_dueling_dqn":
+                    ev_midday_bonus += 2.2 * self.ev_load.current_power
+                elif self.algo == "dueling_dqn":
+                    ev_midday_bonus += 1.7 * self.ev_load.current_power
+                else:
+                    ev_midday_bonus += 1.2 * self.ev_load.current_power
+            elif getattr(self, 'remaining_ev_energy', 0.0) > 1e-6 and ev_action != 1:
+                if self.algo == "t_dueling_dqn":
+                    ev_midday_bonus -= 2.0
+                elif self.algo == "dueling_dqn":
+                    ev_midday_bonus -= 1.5
+                else:
+                    ev_midday_bonus -= 1.0
+            if getattr(self, 'reference_ev_energy', 0.0) > 1e-6:
+                midday_completion = self.actual_ev_energy_charged / self.reference_ev_energy
+                midday_expected = self._expected_ev_completion(time_idx)
+                midday_gap = max(0.0, midday_expected - midday_completion)
+                if midday_gap > 0.03:
+                    if self.ev_load.current_power > 0:
+                        if self.algo == "t_dueling_dqn":
+                            catchup_coef = 3.5
+                        elif self.algo == "dueling_dqn":
+                            catchup_coef = 2.0
+                        else:
+                            catchup_coef = 1.6
+                        ev_midday_bonus += catchup_coef * midday_gap * self.ev_load.current_power
+                    elif ev_action != 1:
+                        if self.algo == "t_dueling_dqn":
+                            miss_coef = 2.6
+                        elif self.algo == "dueling_dqn":
+                            miss_coef = 1.6
+                        else:
+                            miss_coef = 1.2
+                        ev_midday_bonus -= miss_coef * midday_gap
+        elif reward_pv_ratio >= pv_high_ratio and self.ev_load.current_power > 0:
+            ev_midday_bonus += 0.5 * self.ev_load.current_power
         if reward_pv_ratio < pv_mid_ratio and self.ev_load.current_power > 0:
             ev_midday_bonus -= 0.5 * self.ev_load.current_power
 
@@ -2395,22 +3072,83 @@ class CountrysideEnv(gym.Env):
         if reward_pv_ratio < pv_evening_low_ratio and self.ev_load.current_power > 0:
             time_idx = self.current_step % 96
             if time_idx >= 64 and time_idx < 84:
-                low_pv_evening_penalty = -0.2 * self.ev_load.current_power
+                low_pv_evening_penalty = -0.35 * self.ev_load.current_power
             elif time_idx >= 84:
-                low_pv_evening_penalty = -0.1 * self.ev_load.current_power
+                low_pv_evening_penalty = -0.15 * self.ev_load.current_power
+
+        tddqn_evening_charge_penalty = 0.0
+        if (
+            self.algo == "t_dueling_dqn" and
+            72 <= time_idx < 84 and
+            self.ev_load.current_power > 0
+        ):
+            ev_remaining_need = 0.0
+            if getattr(self, 'reference_ev_energy', 0.0) > 1e-6:
+                ev_remaining_need = np.clip(
+                    self.remaining_ev_energy / self.reference_ev_energy,
+                    0.0,
+                    1.0
+                )
+            urgency_relief = np.clip((ev_remaining_need - 0.55) / 0.35, 0.0, 1.0)
+            time_factor = 1.25 - 0.35 * ((time_idx - 72) / 12.0)
+            tddqn_evening_charge_penalty = (
+                -1.05 * time_factor * self.ev_load.current_power *
+                (1.0 - 0.65 * urgency_relief)
+            )
+
+        v2g_soc_guard_penalty = 0.0
+        if time_idx in (84, 95):
+            v2g_target_at_check = 0.55 if time_idx == 84 else 0.50
+            v2g_soc_shortage = max(0.0, v2g_target_at_check - self.v2g_soc)
+            v2g_soc_guard_penalty = -self.v2g_soc_guard_penalty_coef * v2g_soc_shortage
 
         ev_action_encouragement = 0.0
-        if action == 3 and getattr(self, 'reference_ev_energy', 0.0) > 1e-6:
+        if ev_action == 1 and getattr(self, 'reference_ev_energy', 0.0) > 1e-6:
             if getattr(self, 'remaining_ev_energy', 0.0) > 1e-6:
                 base_encouragement = 0.1
                 if self.algo in ["dueling_dqn", "ppo"]:
                     base_encouragement = 0.25
                 ev_action_encouragement = base_encouragement
+        ev_power_smooth_penalty = 0.0
+        if getattr(self, 'reference_ev_energy', 0.0) > 1e-6:
+            prev_ev_reward_power = getattr(
+                self,
+                'prev_ev_reward_power_kw',
+                self.ev_load.current_power
+            )
+            ev_power_change = abs(self.ev_load.current_power - prev_ev_reward_power)
+            smooth_coef = 0.10 if self.algo == "t_dueling_dqn" else 0.03
+            ev_power_smooth_penalty = -smooth_coef * ev_power_change
         battery_missed_discharge_penalty = 0.0
         if action != 0 and self.battery_soc > 0.40 and battery_net_load_ratio > 0.45 and price_ratio > 0.55:
             soc_excess = float(np.clip((self.battery_soc - 0.40) / 0.30, 0.0, 1.0))
             battery_missed_discharge_penalty = -0.12 * soc_excess * (
                 0.5 * battery_net_load_ratio + 0.5 * price_ratio
+            )
+        v2g_missed_discharge_penalty = 0.0
+        v2g_allowed_progress_gap = 0.25 if 72 <= time_idx < 88 else 0.15
+        v2g_reserve_soc = self._get_v2g_reserve_soc(time_idx)
+        is_evening_peak = 72 <= time_idx < 88
+        is_night_or_early = time_idx < 28 or time_idx >= 92
+        net_load_high = battery_net_load_ratio >= 0.55
+        net_load_very_high = battery_net_load_ratio >= 0.75
+        price_high = price_ratio >= 0.55
+        v2g_value_window = (
+            (is_evening_peak and (net_load_high or price_high)) or
+            (is_night_or_early and net_load_very_high and self.v2g_soc > 0.62) or
+            (price_high and net_load_high)
+        )
+        v2g_discharge_opportunity = (
+            self.algo != "baseline" and
+            getattr(self, 'v2g_soc', 0.0) > max(self.v2g_discharge_threshold, v2g_reserve_soc) + 0.02 and
+            getattr(self, 'ev_connection_mask', np.ones(96, dtype=bool))[time_idx] and
+            v2g_value_window
+        )
+        if v2g_discharge_opportunity and v2g_action != 1:
+            v2g_missed_discharge_penalty = (
+                -self.v2g_missed_discharge_penalty_coef *
+                battery_net_load_ratio *
+                max(price_ratio, 0.35)
             )
         ac_temp_violation = max(
             0.0,
@@ -2423,8 +3161,10 @@ class CountrysideEnv(gym.Env):
         ac_comfort_penalty = -(0.8 * ac_temp_violation + 1.2 * ac_range_violation)
         if not self.enable_ac_load:
             ac_comfort_penalty = 0.0
+        v2g_ramp_penalty = -self.v2g_ramp_penalty_coef * getattr(self, 'v2g_last_ramp_delta_kw', 0.0)
+        v2g_new_peak_penalty = -self.v2g_new_peak_penalty_coef * getattr(self, 'v2g_new_peak_excess_kw', 0.0)
         # ================================================================
-        
+
         # 整合多目标奖励 - 使用算法特定权重，包含柔性负荷削峰填谷奖励
         # 修复：移除battery_economic_reward，避免重复计算储能经济收益
         reward = (
@@ -2442,18 +3182,29 @@ class CountrysideEnv(gym.Env):
                 pv_low_reduction_reward +   # 光伏低谷削峰奖励
                 ev_energy_fulfillment_reward +  # 新增：EV充电需求满足度奖励
                 ev_progress_reward +  # 新增：充电进度对齐奖励/惩罚
+                ev_segment_shape_reward +
                 ev_midday_bonus +     # 新增：正午充电激励
                 low_pv_evening_penalty +
+                ev_v2g_net_reward +
+                v2g_peak_reward +
+                v2g_precharge_reward +
+                v2g_soc_guard_penalty +
+                v2g_missed_discharge_penalty +
+                v2g_ramp_penalty +
+                v2g_new_peak_penalty +
                 battery_discharge_reward +
                 battery_missed_discharge_penalty +
                 battery_power_change_penalty +
                 ac_peak_support_reward +
                 ac_comfort_penalty +
                 ev_action_encouragement +
+                ev_power_smooth_penalty +
+                tddqn_evening_charge_penalty +
                 ev_switch_penalty
         )
 
         # 增加Transformer特有的奖励加成
+        self.prev_ev_reward_power_kw = float(max(0.0, self.ev_load.current_power))
         if self.algo.startswith('enhanced_t'):
             reward *= 1.2  # 20%奖励加成
         # 新增跨日惩罚项
@@ -2499,7 +3250,7 @@ class CountrysideEnv(gym.Env):
             (self.ac_load.current_temp - 16.0) / 14.0,  # 归一化空调温度
             (self.ac_load.set_temp - self.ac_load.set_temp_min) /
             (self.ac_load.set_temp_max - self.ac_load.set_temp_min + 1e-5),  # 归一化设定温度
-            self.ev_load.soc,  # EV的SOC
+            self.v2g_soc,  # V2G聚合SOC
             self.shiftable_power / self.max_shiftable_power,  # 可平移负荷比例
             self.ac_load.current_power / self.ac_load.max_power,  # 空调功率比例
             self.ev_load.current_power / self.ev_load.max_power,  # EV功率比例
@@ -2571,6 +3322,12 @@ class CountrysideEnv(gym.Env):
         self.ev_load.current_power = 0.0  # 确保EV功率为0
         self.ev_load.target_power = 0.0   # 确保EV目标功率为0
         self.ev_load.adjust_progress = 0.0  # 确保EV调节进度为0
+        self.v2g_charge_power_kw = 0.0
+        self.v2g_discharge_power_kw = 0.0
+        self.v2g_net_power_kw = 0.0
+        self.prev_v2g_net_power_kw = 0.0
+        self.v2g_last_ramp_delta_kw = 0.0
+        self.v2g_new_peak_excess_kw = 0.0
         self.battery_power_kw = 0.0
         
         self.shiftable_power = 0.0
@@ -2581,6 +3338,7 @@ class CountrysideEnv(gym.Env):
             self.prev_ac_power = 0.0
         if hasattr(self, 'prev_ev_power'):
             self.prev_ev_power = 0.0
+        self.prev_ev_reward_power_kw = 0.0
         if hasattr(self, 'prev_shift_power'):
             self.prev_shift_power = 0.0
         if hasattr(self, 'prev_flexible_power'):
@@ -2590,6 +3348,7 @@ class CountrysideEnv(gym.Env):
         self.battery_power_change_penalty_coef = 0.03
         self.ev_mode = 0
         self.ev_mode_steps = 0
+        self.ev_charge_hold_steps = 0
         self.current_step = 0  # 重置当前步数为 0
         self.current_hour = 0  # 重置当前小时数为 8
 
@@ -2599,9 +3358,11 @@ class CountrysideEnv(gym.Env):
         if self.mode != 'test':
             # 修复：训练模式下SOC在30%-70%之间随机（适应新的15%-85%运行范围）
             self.battery_soc = 0.30 + 0.4 * np.random.random()
+            self.v2g_soc = 0.45 + 0.25 * np.random.random()
         else:
             # 修复：测试模式下降低初始SOC，增加充电空间（30%-50%之间）
             self.battery_soc = 0.30 + 0.1 * (self.test_date_index % 3)
+            self.v2g_soc = self.v2g_initial_soc
 
         # 确保测试模式下不使用随机初始化
         if self.mode == 'test':
@@ -2641,6 +3402,9 @@ class CountrysideEnv(gym.Env):
         # 重置柔性负荷功率 - 确保测试模式下所有算法起始点一致
         self.ac_load.current_power = 0.0  # 空调的功率
         self.ev_load.current_power = 0.0  # EV的功率
+        self.v2g_charge_power_kw = 0.0
+        self.v2g_discharge_power_kw = 0.0
+        self.v2g_net_power_kw = 0.0
         self.shiftable_power = 0.0  # 可平移负荷功率
 
         # 计算归一化后的标量值
@@ -2666,28 +3430,59 @@ class CountrysideEnv(gym.Env):
             real_ev_load_day = self._get_real_ev_load_for_day(self.current_day)
             
             if real_ev_load_day is not None and len(real_ev_load_day) > 0:
+                self.real_ev_total_profile = np.asarray(real_ev_load_day, dtype=np.float32)
+                self.reference_ev_load_profile = np.maximum(
+                    self.real_ev_total_profile,
+                    0.0
+                ) * self.ev_slow_ratio
+                self.ev_uncontrolled_profile = np.maximum(
+                    np.maximum(self.real_ev_total_profile, 0.0) - self.reference_ev_load_profile,
+                    0.0
+                ).astype(np.float32)
+
                 # 计算参考总充电量（kWh）
                 # 每个时间步是0.25小时（15分钟），功率单位是kW
-                self.reference_ev_energy = np.sum(np.maximum(real_ev_load_day, 0)) * 0.25
-                
+                self.reference_ev_energy = float(np.sum(self.reference_ev_load_profile) * 0.25)
+
                 # 初始化实际已充电量
                 self.actual_ev_energy_charged = 0.0
                 self.remaining_ev_energy = self.reference_ev_energy
-                # 默认允许全天调度；如需限制可根据真实数据生成连接窗口
-                self.ev_connection_mask = np.ones(96, dtype=bool)
-                
+
+                self.ev_connection_ratio = self._build_ev_connection_ratio(self.reference_ev_load_profile)
+                self.ev_connection_mask = self.ev_connection_ratio > 0.05
+
+                self.ev_segment_reference_energy = {}
+                self.ev_segment_actual_energy = {}
+                for idx, (start, end, _) in enumerate(self.ev_night_windows):
+                    seg_name = f"segment_{idx}"
+                    ref_energy = float(np.sum(self.reference_ev_load_profile[start:end]) * 0.25)
+                    self.ev_segment_reference_energy[seg_name] = ref_energy
+                    self.ev_segment_actual_energy[seg_name] = 0.0
+
                 if self.verbose:
                     print(f"[EV总量守恒] 今日EV参考充电总量: {self.reference_ev_energy:.2f} kWh")
             else:
+                self.real_ev_total_profile = np.zeros(96, dtype=np.float32)
+                self.reference_ev_load_profile = np.zeros(96, dtype=np.float32)
+                self.ev_uncontrolled_profile = np.zeros(96, dtype=np.float32)
                 self.reference_ev_energy = 0.0
                 self.actual_ev_energy_charged = 0.0
                 self.remaining_ev_energy = 0.0
+                self.ev_connection_ratio = np.ones(96, dtype=np.float32)
                 self.ev_connection_mask = np.ones(96, dtype=bool)
+                self.ev_segment_reference_energy = {}
+                self.ev_segment_actual_energy = {}
         else:
+            self.real_ev_total_profile = np.zeros(96, dtype=np.float32)
+            self.reference_ev_load_profile = np.zeros(96, dtype=np.float32)
+            self.ev_uncontrolled_profile = np.zeros(96, dtype=np.float32)
             self.reference_ev_energy = 0.0
             self.actual_ev_energy_charged = 0.0
             self.remaining_ev_energy = 0.0
+            self.ev_connection_ratio = np.ones(96, dtype=np.float32)
             self.ev_connection_mask = np.ones(96, dtype=bool)
+            self.ev_segment_reference_energy = {}
+            self.ev_segment_actual_energy = {}
         # 初始化EV调度目标为0
         self.ev_load.set_target(0.0)
         # ================================================================
@@ -2717,7 +3512,7 @@ class CountrysideEnv(gym.Env):
             (self.ac_load.current_temp - 16.0) / 14.0,  # 新增：归一化温度
             (self.ac_load.set_temp - self.ac_load.set_temp_min) /
             (self.ac_load.set_temp_max - self.ac_load.set_temp_min + 1e-5),  # 归一化设定温度
-            self.ev_load.soc,  # 新增：电动汽车SOC
+            self.v2g_soc,  # 新增：V2G聚合SOC
             self.shiftable_power / self.max_shiftable_power,  # 新增：可平移负荷比例
             self.ac_load.current_power / self.ac_load.max_power,  # 空调功率（新增）
             self.ev_load.current_power / self.ev_load.max_power,  # EV功率（新增）
@@ -2772,7 +3567,9 @@ class CountrysideEnv(gym.Env):
                 self.ac_load.current_power = 0.0
                 self.ac_load.target_power = 0.0
                 self.ac_load.adjust_progress = 0.0
-            self.ev_load.current_power = self.ev_load.target_power
+            # EV aggregate charging should ramp toward the target instead of
+            # jumping instantly between 15-minute dispatch steps.
+            self.ev_load.update(self.ev_dispatch_ramp_minutes)
             if not self.enable_shiftable_load:
                 self.shiftable_power = 0.0
                 self.shift_delay = 0

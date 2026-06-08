@@ -108,6 +108,10 @@ class PPOTrainer:
             'prices': []
         }
         all_ev_loads = []  # 新增：收集EV负荷数据
+        all_ev_completion_actual = []
+        all_ev_completion_expected = []
+        all_v2g_discharge_powers = []
+        all_v2g_charge_powers = []
         all_battery_powers = []  # 新增：收集储能原始功率数据
         
         # 测试多个单日
@@ -131,6 +135,10 @@ class PPOTrainer:
             # 每日测试数据
             daily_loads, daily_pvs, daily_socs, daily_pv_util, daily_prices = [], [], [], [], []
             daily_ev_loads = []  # 新增：每日EV负荷
+            daily_ev_completion_actual = []
+            daily_ev_completion_expected = []
+            daily_v2g_discharge_powers = []
+            daily_v2g_charge_powers = []
             daily_battery_powers = []  # 新增：每日储能功率
             
             state = env.reset()
@@ -146,12 +154,16 @@ class PPOTrainer:
             while not done:
                 step_count += 1
                 raw_pv = env._get_pv_output()
-                ev_power = env.ev_load.current_power
-                # 修复：使用charge_indices正确映射到实际数据索引
                 current_step_idx = env.current_step % 96
+                ev_charge_power = (
+                    env._get_uncontrolled_ev_power(current_step_idx) +
+                    max(0.0, env.ev_load.current_power)
+                )
+                v2g_net_power = getattr(env, 'v2g_net_power_kw', 0.0)
+                # 修复：使用charge_indices正确映射到实际数据索引
                 actual_charge_idx = env.charge_indices[env.current_day]
                 real_base_load = env.charging_data.iloc[actual_charge_idx, 1 + current_step_idx]
-                total_load = real_base_load + ev_power
+                total_load = real_base_load + ev_charge_power + v2g_net_power
                 
                 daily_loads.append(total_load)
                 daily_pvs.append(raw_pv)
@@ -160,7 +172,20 @@ class PPOTrainer:
                 daily_prices.append(env._get_electricity_price())
                 daily_battery_powers.append(env.battery_power_kw)
                 # 新增：记录EV负荷（调度后的实际值）
-                daily_ev_loads.append(ev_power)
+                daily_ev_loads.append(ev_charge_power)
+                reference_energy = getattr(env, 'reference_ev_energy', 0.0)
+                if reference_energy > 1e-6:
+                    daily_ev_completion_actual.append(
+                        getattr(env, 'actual_ev_energy_charged', 0.0) / reference_energy
+                    )
+                    daily_ev_completion_expected.append(
+                        env._expected_ev_completion(current_step_idx)
+                    )
+                else:
+                    daily_ev_completion_actual.append(0.0)
+                    daily_ev_completion_expected.append(0.0)
+                daily_v2g_discharge_powers.append(getattr(env, 'v2g_discharge_power_kw', 0.0))
+                daily_v2g_charge_powers.append(getattr(env, 'v2g_charge_power_kw', 0.0))
                 
                 # 执行动作
                 if step_count == 1:
@@ -180,6 +205,10 @@ class PPOTrainer:
             all_test_results['pv_util'].extend(daily_pv_util)
             all_test_results['prices'].extend(daily_prices)
             all_ev_loads.extend(daily_ev_loads)  # 新增：保存EV负荷
+            all_ev_completion_actual.extend(daily_ev_completion_actual)
+            all_ev_completion_expected.extend(daily_ev_completion_expected)
+            all_v2g_discharge_powers.extend(daily_v2g_discharge_powers)
+            all_v2g_charge_powers.extend(daily_v2g_charge_powers)
             all_battery_powers.extend(daily_battery_powers)
             
             if (day_idx + 1) % 5 == 0:
@@ -190,6 +219,10 @@ class PPOTrainer:
         
         # 保存EV负荷数据
         np.save(os.path.join(self.output_dir, "ppo_ev_loads.npy"), all_ev_loads)
+        np.save(os.path.join(self.output_dir, "ppo_ev_completion_actual.npy"), all_ev_completion_actual)
+        np.save(os.path.join(self.output_dir, "ppo_ev_completion_expected.npy"), all_ev_completion_expected)
+        np.save(os.path.join(self.output_dir, "ppo_v2g_discharge_powers.npy"), all_v2g_discharge_powers)
+        np.save(os.path.join(self.output_dir, "ppo_v2g_charge_powers.npy"), all_v2g_charge_powers)
         np.save(os.path.join(self.output_dir, "ppo_battery_powers.npy"), all_battery_powers)
         print(f"   已保存PPO的EV负荷数据: {len(all_ev_loads)}个时间点")
         

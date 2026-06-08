@@ -26,6 +26,8 @@ class BaselineTrainer:
         all_before_pv_util, all_before_prices = [], []
         all_base_loads = []  # 新增：基础负荷（固定部分）
         all_ev_loads = []  # 新增：EV负荷数据
+        all_ev_completion_actual = []
+        all_ev_completion_expected = []
         all_battery_powers = []  # 新增：储能原始功率数据
         
         max_steps = 96  # 单日96步
@@ -79,7 +81,18 @@ class BaselineTrainer:
                     if real_ev_load is not None:
                         ev_power = real_ev_load[current_step_idx]
                 all_ev_loads.append(ev_power)
-                
+                reference_energy = getattr(env, 'reference_ev_energy', 0.0)
+                if reference_energy > 1e-6:
+                    all_ev_completion_actual.append(
+                        getattr(env, 'actual_ev_energy_charged', 0.0) / reference_energy
+                    )
+                    all_ev_completion_expected.append(
+                        env._expected_ev_completion(current_step_idx)
+                    )
+                else:
+                    all_ev_completion_actual.append(0.0)
+                    all_ev_completion_expected.append(0.0)
+
                 # 执行动作
                 if env.battery_soc > 0.6 and env._is_peak_hour():
                     action = 0
@@ -117,6 +130,8 @@ class BaselineTrainer:
         np.save(os.path.join(self.output_dir, "before_prices.npy"), all_before_prices)
         np.save(os.path.join(self.output_dir, "base_loads.npy"), all_base_loads)  # 新增：保存基础负荷
         np.save(os.path.join(self.output_dir, "baseline_ev_loads.npy"), all_ev_loads)  # 新增：保存EV负荷
+        np.save(os.path.join(self.output_dir, "baseline_ev_completion_actual.npy"), all_ev_completion_actual)
+        np.save(os.path.join(self.output_dir, "baseline_ev_completion_expected.npy"), all_ev_completion_expected)
         np.save(os.path.join(self.output_dir, "baseline_battery_powers.npy"), all_battery_powers)
 
         return all_before_loads, all_before_pvs, all_before_socs, all_before_pv_util, all_before_prices, all_base_loads, all_ev_loads, all_battery_powers

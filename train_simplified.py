@@ -41,6 +41,28 @@ def main():
     print(f"输出目录: {output_dir}")
     
     # ========== 1. 训练各算法 ==========
+    def calculate_ev_dispatch_metrics(ev_series):
+        ev = np.maximum(np.asarray(ev_series, dtype=float), 0.0)
+        total_kwh = float(np.sum(ev) * 0.25)
+        if ev.size == 0 or total_kwh <= 1e-9:
+            return {
+                'total_kwh': 0.0,
+                'midday_ratio': 0.0,
+                'evening_ratio': 0.0,
+                'ramp_sum_kw': 0.0,
+                'max_step_change_kw': 0.0,
+            }
+        midday_kwh = float(np.sum(ev[40:63]) * 0.25)
+        evening_kwh = float(np.sum(ev[72:84]) * 0.25)
+        step_changes = np.abs(np.diff(ev)) if ev.size > 1 else np.array([0.0])
+        return {
+            'total_kwh': total_kwh,
+            'midday_ratio': midday_kwh / total_kwh,
+            'evening_ratio': evening_kwh / total_kwh,
+            'ramp_sum_kw': float(np.sum(step_changes)),
+            'max_step_change_kw': float(np.max(step_changes)),
+        }
+
     print("\n" + "="*60)
     print("开始训练强化学习算法")
     print("="*60)
@@ -145,7 +167,9 @@ def main():
         plot_battery_soc_comparison,
         plot_ev_load_comparison,
         plot_v2g_discharge_power_comparison,
-        plot_battery_power_comparison
+        plot_v2g_charge_power_comparison,
+        plot_battery_power_comparison,
+        plot_ev_completion_vs_expected
     )
     
     # 3.1 收集训练奖励数据
@@ -478,8 +502,87 @@ def main():
         # 传入None作为baseline_ev_loads，避免重复绘制与真实EV相同的曲线
         plot_ev_load_comparison(algorithm_ev_loads, None, real_ev_loads,
                                typical_day_dates_str, typical_day_indices, output_dir)
-        plot_v2g_discharge_power_comparison(algorithm_ev_loads, real_ev_loads,
-                                           typical_day_dates_str, typical_day_indices, output_dir)
+
+        def load_optional_series(filename):
+            path = os.path.join(output_dir, filename)
+            if os.path.exists(path):
+                return np.load(path).tolist()
+            print(f"提示：未找到 {filename}，跳过对应V2G可视化数据")
+            return None
+
+        def load_optional_series_any(*filenames):
+            for filename in filenames:
+                data = load_optional_series(filename)
+                if data is not None:
+                    return data
+            return None
+
+        algorithm_v2g_discharge_powers = {
+            'DDQN': load_optional_series("ddqn_v2g_discharge_powers.npy"),
+            'T-DDQN': load_optional_series("t_ddqn_v2g_discharge_powers.npy"),
+            'PPO': load_optional_series("ppo_v2g_discharge_powers.npy")
+        }
+        algorithm_v2g_charge_powers = {
+            'DDQN': load_optional_series("ddqn_v2g_charge_powers.npy"),
+            'T-DDQN': load_optional_series("t_ddqn_v2g_charge_powers.npy"),
+            'PPO': load_optional_series("ppo_v2g_charge_powers.npy")
+        }
+        if ablation_ev_loads is not None:
+            algorithm_v2g_discharge_powers['Ablation'] = load_optional_series_any(
+                "ablation_v2g_discharge_powers.npy",
+                os.path.join("ablation", "ablation_v2g_discharge_powers.npy")
+            )
+            algorithm_v2g_charge_powers['Ablation'] = load_optional_series_any(
+                "ablation_v2g_charge_powers.npy",
+                os.path.join("ablation", "ablation_v2g_charge_powers.npy")
+            )
+
+        algorithm_v2g_discharge_powers = {
+            name: data for name, data in algorithm_v2g_discharge_powers.items()
+            if data is not None
+        }
+        algorithm_v2g_charge_powers = {
+            name: data for name, data in algorithm_v2g_charge_powers.items()
+            if data is not None
+        }
+
+        if algorithm_v2g_discharge_powers:
+            plot_v2g_discharge_power_comparison(algorithm_v2g_discharge_powers, real_ev_loads,
+                                               typical_day_dates_str, typical_day_indices, output_dir)
+        if algorithm_v2g_charge_powers:
+            plot_v2g_charge_power_comparison(algorithm_v2g_charge_powers,
+                                             typical_day_dates_str, typical_day_indices, output_dir)
+
+        algorithm_completion_data = {}
+        for algo_name, prefix in [
+            ('Baseline', 'baseline'),
+            ('DDQN', 'ddqn'),
+            ('T-DDQN', 't_ddqn'),
+            ('Ablation', 'ablation'),
+            ('PPO', 'ppo'),
+        ]:
+            if algo_name == 'Ablation':
+                actual = load_optional_series(f"{prefix}_ev_completion_actual.npy")
+                expected = load_optional_series(f"{prefix}_ev_completion_expected.npy")
+                if actual is None:
+                    actual = load_optional_series(os.path.join('ablation', f"{prefix}_ev_completion_actual.npy"))
+                if expected is None:
+                    expected = load_optional_series(os.path.join('ablation', f"{prefix}_ev_completion_expected.npy"))
+            else:
+                actual = load_optional_series(f"{prefix}_ev_completion_actual.npy")
+                expected = load_optional_series(f"{prefix}_ev_completion_expected.npy")
+            if actual is not None and expected is not None:
+                algorithm_completion_data[algo_name] = {
+                    'actual': actual,
+                    'expected': expected,
+                }
+        if algorithm_completion_data:
+            plot_ev_completion_vs_expected(
+                algorithm_completion_data,
+                typical_day_dates_str,
+                typical_day_indices,
+                output_dir
+            )
     else:
         print("警告：未找到真实EV数据，跳过EV负荷调度对比图")
     
@@ -504,6 +607,10 @@ def main():
         print(f"   06b_典型日2EV负荷调度对比_{typical_day_dates_str[1]}.png")
         print(f"   09a_典型日1V2G放电功率曲线_{typical_day_dates_str[0]}.png")
         print(f"   09b_典型日2V2G放电功率曲线_{typical_day_dates_str[1]}.png")
+        print(f"   10a_典型日1V2G补能功率曲线_{typical_day_dates_str[0]}.png")
+        print(f"   10b_典型日2V2G补能功率曲线_{typical_day_dates_str[1]}.png")
+        print(f"   11a_典型日1EV充电完成度_vs期望完成度_{typical_day_dates_str[0]}.png")
+        print(f"   11b_典型日2EV充电完成度_vs期望完成度_{typical_day_dates_str[1]}.png")
     print(f"\n📅 典型日期: {', '.join(typical_day_dates_str)}")
     print("="*60 + "\n")
     
@@ -512,6 +619,44 @@ def main():
     print("📊 开始输出典型日的详细指标数据...")
     print("="*60 + "\n")
     
+    ev_metric_sources = {
+        'Baseline': baseline_ev_loads,
+        'DDQN': ddqn_ev_loads,
+        'T-DDQN': t_ddqn_ev_loads,
+        'Ablation': ablation_ev_loads,
+        'PPO': ppo_ev_loads,
+    }
+    metrics_path = os.path.join(output_dir, 'ev_dispatch_metrics.csv')
+    with open(metrics_path, 'w', encoding='utf-8') as f:
+        f.write('algorithm,scope,date,total_kwh,midday_ratio,evening_ratio,ramp_sum_kw,max_step_change_kw\n')
+        for algo_name, ev_data in ev_metric_sources.items():
+            if ev_data is None:
+                continue
+            all_metrics = calculate_ev_dispatch_metrics(ev_data)
+            f.write(
+                f"{algo_name},all,all,"
+                f"{all_metrics['total_kwh']:.6f},"
+                f"{all_metrics['midday_ratio']:.6f},"
+                f"{all_metrics['evening_ratio']:.6f},"
+                f"{all_metrics['ramp_sum_kw']:.6f},"
+                f"{all_metrics['max_step_change_kw']:.6f}\n"
+            )
+            for day_idx, date_str in zip(typical_day_indices, typical_day_dates_str):
+                start_idx = day_idx * 96
+                end_idx = start_idx + 96
+                if end_idx > len(ev_data):
+                    continue
+                day_metrics = calculate_ev_dispatch_metrics(ev_data[start_idx:end_idx])
+                f.write(
+                    f"{algo_name},typical,{date_str},"
+                    f"{day_metrics['total_kwh']:.6f},"
+                    f"{day_metrics['midday_ratio']:.6f},"
+                    f"{day_metrics['evening_ratio']:.6f},"
+                    f"{day_metrics['ramp_sum_kw']:.6f},"
+                    f"{day_metrics['max_step_change_kw']:.6f}\n"
+                )
+    print(f"   [DONE] Saved EV dispatch metrics: {metrics_path}")
+
     import pandas as pd
     
     # 准备算法列表

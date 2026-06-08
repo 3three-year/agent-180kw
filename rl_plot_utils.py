@@ -680,7 +680,7 @@ def plot_ev_load_comparison(algorithm_ev_loads, baseline_ev_loads, real_ev_loads
         
         # 1. 绘制真实EV负荷（调度前的参考基准，也是Baseline的结果）
         if real_ev_loads is not None and end_idx <= len(real_ev_loads):
-            real_ev_day = real_ev_loads[start_idx:end_idx]
+            real_ev_day = np.maximum(np.array(real_ev_loads[start_idx:end_idx], dtype=float), 0.0)
             ax.plot(time_steps, real_ev_day, label='真实EV负荷（未调度，Baseline）',
                    color=colors['Real EV'], linewidth=3.0, alpha=0.8,
                    linestyle=linestyles['Real EV'], zorder=1)
@@ -688,8 +688,8 @@ def plot_ev_load_comparison(algorithm_ev_loads, baseline_ev_loads, real_ev_loads
         # 注意：Baseline不调控EV，所以与真实EV负荷一致，不需要单独绘制
         # 如果传入了baseline_ev_loads但它与real_ev_loads不同，才单独绘制
         if baseline_ev_loads is not None and real_ev_loads is not None:
-            baseline_ev_day = baseline_ev_loads[start_idx:end_idx]
-            real_ev_day = real_ev_loads[start_idx:end_idx]
+            baseline_ev_day = np.maximum(np.array(baseline_ev_loads[start_idx:end_idx], dtype=float), 0.0)
+            real_ev_day = np.maximum(np.array(real_ev_loads[start_idx:end_idx], dtype=float), 0.0)
             # 检查是否不同（允许小误差）
             if not np.allclose(baseline_ev_day, real_ev_day, rtol=0.01):
                 ax.plot(time_steps, baseline_ev_day, label='Baseline（异常：应与真实EV一致）',
@@ -706,7 +706,7 @@ def plot_ev_load_comparison(algorithm_ev_loads, baseline_ev_loads, real_ev_loads
                 print(f"警告：{algo_name} 第{day_idx}天EV数据超出范围")
                 continue
             
-            algo_ev_day = ev_loads_data[start_idx:end_idx]
+            algo_ev_day = np.maximum(np.array(ev_loads_data[start_idx:end_idx], dtype=float), 0.0)
             
             color = colors.get(algo_name, '#000000')
             linestyle = linestyles.get(algo_name, '-')
@@ -760,15 +760,14 @@ def plot_ev_load_comparison(algorithm_ev_loads, baseline_ev_loads, real_ev_loads
         print(f"[DONE] Generated: {output_dir}/{filename}")
 
 
-def plot_v2g_discharge_power_comparison(algorithm_ev_loads, real_ev_loads,
+def plot_v2g_discharge_power_comparison(algorithm_v2g_discharge_powers, real_ev_loads,
                                         test_dates, day_indices, output_dir='output_image'):
     """
     图9: 典型日V2G放电功率对比图（每个典型日生成一张图）
 
     口径说明：
-    - 基于EV负荷曲线提取V2G放电功率
-    - EV负荷<0 时视为放电，绘图时转换为正值功率
-    - EV负荷>=0 时记为0，不显示充电部分
+    - 优先使用独立记录的V2G放电功率
+    - 每个柱表示一个15分钟调度步长内的平均放电功率
     """
     colors = {
         'Real EV': '#808080',
@@ -799,22 +798,29 @@ def plot_v2g_discharge_power_comparison(algorithm_ev_loads, real_ev_loads,
             real_ev_day = np.array(real_ev_loads[start_idx:end_idx], dtype=float)
             real_v2g_day = np.maximum(-real_ev_day, 0.0)
             ax.plot(time_steps, real_v2g_day, label='真实V2G放电功率（未调度）',
-                    color=colors['Real EV'], linewidth=3.0, alpha=0.8,
+                    color=colors['Real EV'], linewidth=2.5, alpha=0.8,
                     linestyle=linestyles['Real EV'], zorder=1)
 
-        for algo_name, ev_loads_data in algorithm_ev_loads.items():
-            if end_idx > len(ev_loads_data):
+        algo_items = list(algorithm_v2g_discharge_powers.items())
+        group_width = 0.88
+        bar_width = group_width / max(len(algo_items), 1)
+        offsets = np.linspace(
+            -bar_width * max(len(algo_items) - 1, 0) / 2,
+            bar_width * max(len(algo_items) - 1, 0) / 2,
+            max(len(algo_items), 1)
+        )
+
+        for offset, (algo_name, v2g_data) in zip(offsets, algo_items):
+            if end_idx > len(v2g_data):
                 print(f"警告：{algo_name} 第{day_idx}天V2G数据超出范围")
                 continue
 
-            algo_ev_day = np.array(ev_loads_data[start_idx:end_idx], dtype=float)
-            algo_v2g_day = np.maximum(-algo_ev_day, 0.0)
+            algo_v2g_day = np.maximum(np.array(v2g_data[start_idx:end_idx], dtype=float), 0.0)
 
             color = colors.get(algo_name, '#000000')
-            linestyle = linestyles.get(algo_name, '-')
-            ax.plot(time_steps, algo_v2g_day, label=f'{algo_name}',
-                    color=color, linewidth=2.5, alpha=0.85,
-                    linestyle=linestyle, zorder=3)
+            ax.bar(time_steps + offset, algo_v2g_day, width=bar_width,
+                   label=f'{algo_name}', color=color, alpha=0.68,
+                   edgecolor='white', linewidth=0.3, zorder=3)
 
         ax.set_xlabel('时间', fontsize=13, fontweight='bold')
         ax.set_ylabel('V2G放电功率 (kW)', fontsize=13, fontweight='bold')
@@ -836,6 +842,134 @@ def plot_v2g_discharge_power_comparison(algorithm_ev_loads, real_ev_loads,
         os.makedirs(output_dir, exist_ok=True)
 
         filename = f'09{chr(96+day_num)}_典型日{day_num}V2G放电功率曲线_{date_str}.png'
+        plt.savefig(os.path.join(output_dir, filename),
+                    dpi=300, bbox_inches='tight', facecolor='white')
+        plt.close()
+
+        print(f"[DONE] Generated: {output_dir}/{filename}")
+
+
+def plot_v2g_charge_power_comparison(algorithm_v2g_charge_powers,
+                                     test_dates, day_indices, output_dir='output_image'):
+    """图10: V2G补能功率对比图。每个柱表示一个15分钟调度步长。"""
+    colors = {
+        'DDQN': '#2E86AB',
+        'T-DDQN': '#A23B72',
+        'PPO': '#F18F01',
+        'Ablation': '#C73E1D'
+    }
+
+    for day_num, (day_idx, date_str) in enumerate(zip(day_indices, test_dates), 1):
+        fig, ax = plt.subplots(figsize=(16, 8))
+        time_steps = np.arange(96)
+        time_labels = [f'{h:02d}:{m:02d}' for h in range(24) for m in [0, 15, 30, 45]]
+        start_idx = day_idx * 96
+        end_idx = start_idx + 96
+
+        algo_items = list(algorithm_v2g_charge_powers.items())
+        group_width = 0.88
+        bar_width = group_width / max(len(algo_items), 1)
+        offsets = np.linspace(
+            -bar_width * max(len(algo_items) - 1, 0) / 2,
+            bar_width * max(len(algo_items) - 1, 0) / 2,
+            max(len(algo_items), 1)
+        )
+
+        for offset, (algo_name, v2g_data) in zip(offsets, algo_items):
+            if end_idx > len(v2g_data):
+                print(f"警告：{algo_name} 第{day_idx}天V2G补能数据超出范围")
+                continue
+            v2g_day = np.maximum(np.array(v2g_data[start_idx:end_idx], dtype=float), 0.0)
+            ax.bar(time_steps + offset, v2g_day, width=bar_width,
+                   label=f'{algo_name}', color=colors.get(algo_name, '#000000'),
+                   alpha=0.68, edgecolor='white', linewidth=0.3, zorder=3)
+
+        ax.set_xlabel('时间', fontsize=13, fontweight='bold')
+        ax.set_ylabel('V2G补能功率 (kW)', fontsize=13, fontweight='bold')
+        ax.set_xticks(time_steps[::8])
+        ax.set_xticklabels([time_labels[i] for i in range(0, 96, 8)], rotation=45, ha='right')
+        ax.legend(loc='upper right', fontsize=11, frameon=True, shadow=True, ncol=2)
+        ax.grid(True, alpha=0.3, linestyle='--', linewidth=0.8)
+        ax.set_ylim(bottom=0)
+
+        for spine in ax.spines.values():
+            spine.set_linewidth(1.2)
+
+        plt.tight_layout()
+        os.makedirs(output_dir, exist_ok=True)
+        filename = f'10{chr(96+day_num)}_典型日{day_num}V2G补能功率曲线_{date_str}.png'
+        plt.savefig(os.path.join(output_dir, filename),
+                    dpi=300, bbox_inches='tight', facecolor='white')
+        plt.close()
+
+        print(f"[DONE] Generated: {output_dir}/{filename}")
+
+
+def plot_ev_completion_vs_expected(algorithm_completion_data, test_dates, day_indices,
+                                    output_dir='output_image'):
+    """图11: EV实际充电完成度与期望完成度对比。"""
+    colors = {
+        'Baseline': '#6C757D',
+        'DDQN': '#2E86AB',
+        'T-DDQN': '#A23B72',
+        'PPO': '#F18F01',
+        'Ablation': '#C73E1D'
+    }
+    linestyles = {
+        'Baseline': '-',
+        'DDQN': '-',
+        'T-DDQN': '--',
+        'PPO': '-.',
+        'Ablation': ':'
+    }
+
+    for day_num, (day_idx, date_str) in enumerate(zip(day_indices, test_dates), 1):
+        fig, ax = plt.subplots(figsize=(16, 8))
+        time_steps = np.arange(96)
+        time_labels = [f'{h:02d}:{m:02d}' for h in range(24) for m in [0, 15, 30, 45]]
+        start_idx = day_idx * 96
+        end_idx = start_idx + 96
+
+        expected_plotted = False
+        for algo_name, completion_data in algorithm_completion_data.items():
+            actual = completion_data.get('actual')
+            expected = completion_data.get('expected')
+            if actual is None or expected is None or end_idx > len(actual) or end_idx > len(expected):
+                print(f"警告：{algo_name} 第{day_idx}天EV完成度数据超出范围")
+                continue
+
+            actual_day = np.clip(np.array(actual[start_idx:end_idx], dtype=float), 0.0, 1.05) * 100.0
+            expected_day = np.clip(np.array(expected[start_idx:end_idx], dtype=float), 0.0, 1.05) * 100.0
+
+            if not expected_plotted:
+                ax.plot(time_steps, expected_day, label='期望完成度',
+                        color='#333333', linewidth=3.0, alpha=0.9,
+                        linestyle='--', zorder=2)
+                expected_plotted = True
+
+            ax.plot(time_steps, actual_day, label=f'{algo_name}实际完成度',
+                    color=colors.get(algo_name, '#000000'), linewidth=2.5,
+                    alpha=0.85, linestyle=linestyles.get(algo_name, '-'), zorder=3)
+
+        ax.axvspan(72, 84, alpha=0.08, color='red', label='18:00-21:00晚高峰窗口')
+        ax.set_xlabel('时间', fontsize=13, fontweight='bold')
+        ax.set_ylabel('EV充电完成度 (%)', fontsize=13, fontweight='bold')
+        ax.set_xticks(time_steps[::8])
+        ax.set_xticklabels([time_labels[i] for i in range(0, 96, 8)], rotation=45, ha='right')
+        ax.set_ylim(0, 105)
+
+        handles, labels = ax.get_legend_handles_labels()
+        by_label = dict(zip(labels, handles))
+        ax.legend(by_label.values(), by_label.keys(),
+                  loc='lower right', fontsize=11, frameon=True, shadow=True, ncol=2)
+        ax.grid(True, alpha=0.3, linestyle='--', linewidth=0.8)
+
+        for spine in ax.spines.values():
+            spine.set_linewidth(1.2)
+
+        plt.tight_layout()
+        os.makedirs(output_dir, exist_ok=True)
+        filename = f'11{chr(96+day_num)}_典型日{day_num}EV充电完成度_vs期望完成度_{date_str}.png'
         plt.savefig(os.path.join(output_dir, filename),
                     dpi=300, bbox_inches='tight', facecolor='white')
         plt.close()

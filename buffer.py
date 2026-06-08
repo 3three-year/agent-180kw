@@ -6,10 +6,10 @@ class ReplayBuffer:
         self.batch_size = batch_size
         self.mem_cnt = 0
 
-        self.state_memory = np.zeros((self.mem_size, state_dim))
-        self.action_memory = np.zeros((self.mem_size,))
-        self.reward_memory = np.zeros((self.mem_size,))
-        self.next_state_memory = np.zeros((self.mem_size, state_dim))
+        self.state_memory = np.zeros((self.mem_size, state_dim), dtype=np.float32)
+        self.action_memory = np.zeros((self.mem_size,), dtype=np.int64)
+        self.reward_memory = np.zeros((self.mem_size,), dtype=np.float32)
+        self.next_state_memory = np.zeros((self.mem_size, state_dim), dtype=np.float32)
         self.terminal_memory = np.zeros((self.mem_size,), dtype=bool)
 
     def store_transition(self, state, action, reward, state_, done):
@@ -45,8 +45,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
         # 预分配内存避免重复创建数组
         if self.state_memory is None:
-            self.state_memory = np.zeros((self.mem_size, *state.shape))
-            self.next_state_memory = np.zeros((self.mem_size, *state_.shape))
+            self.state_memory = np.zeros((self.mem_size, *state.shape), dtype=np.float32)
+            self.next_state_memory = np.zeros((self.mem_size, *state_.shape), dtype=np.float32)
 
         self.state_memory[mem_idx] = state
         self.action_memory[mem_idx] = action
